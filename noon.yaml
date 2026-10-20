@@ -1,0 +1,18 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/brettinternet/noon/main/noon.schema.json
+version: 1
+
+jobs:
+  up:
+    description: >
+      Ensure the hum stack is running Monday–Thursday, 07:00–16:45. Idempotent: waits for
+      readiness, then returns.
+    schedule: "*/15 7-16 * * 1-4"
+    missed: skip
+    run: [hum, up, --detach]
+    timeout: 2m
+
+  down:
+    description: Stop the hum stack at the end of the Monday–Thursday window.
+    schedule: "0 17 * * 1-4"
+    run: [hum, down]
+    timeout: 1m
