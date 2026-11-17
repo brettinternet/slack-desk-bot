@@ -13,7 +13,8 @@ import {
   uptime as systemUptime,
 } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
-import { StringEnum, Type } from "@earendil-works/pi-ai";
+import { StringEnum } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import {
   formatSize,
   generateUnifiedPatch,
@@ -100,6 +101,11 @@ const SYSTEM_ACTIONS = [
 type GitAction = (typeof GIT_ACTIONS)[number];
 type RepoFunAction = (typeof REPO_FUN_ACTIONS)[number];
 type SystemAction = (typeof SYSTEM_ACTIONS)[number];
+
+// StringEnum emits provider-friendly `{ type: "string", enum }`; TUnsafe lets TypeBox infer the literal union.
+function actionEnum<const T extends readonly string[]>(values: T, description: string) {
+  return Type.Unsafe<T[number]>(StringEnum(values, { description }));
+}
 
 export interface GitInspectInput {
   action: GitAction;
@@ -1841,7 +1847,7 @@ export function brokeredTools(
           "Use git_inspect only for inspection; it cannot mutate the repository, contact remotes, or run hooks.",
         ],
         parameters: Type.Object({
-          action: StringEnum(GIT_ACTIONS, { description: "Safe Git inspection operation" }),
+          action: actionEnum(GIT_ACTIONS, "Safe Git inspection operation"),
           repository: Type.Optional(
             Type.String({
               description:
@@ -1915,9 +1921,7 @@ export function brokeredTools(
           "Use repo_fun for playful team questions and lightweight repository celebrations; label its personality, weather, fortune, and bus-factor-style conclusions as approximate.",
         ],
         parameters: Type.Object({
-          action: StringEnum(REPO_FUN_ACTIONS, {
-            description: "Playful repository insight to generate",
-          }),
+          action: actionEnum(REPO_FUN_ACTIONS, "Playful repository insight to generate"),
           repository: Type.Optional(
             Type.String({
               description: "Workspace-relative Git repository root; defaults to the workspace",
@@ -1949,9 +1953,7 @@ export function brokeredTools(
           "Use system_info for supported runtime health, clock, or OS details; Linux results describe the container, not the Docker host.",
         ],
         parameters: Type.Object({
-          action: StringEnum(SYSTEM_ACTIONS, {
-            description: "Benign host information to retrieve",
-          }),
+          action: actionEnum(SYSTEM_ACTIONS, "Benign host information to retrieve"),
         }),
         async execute(_toolCallId, params, signal) {
           return {
