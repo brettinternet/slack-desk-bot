@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import type { TurnBudget, TurnBudgetReason } from "./agent.ts";
+import { writeJsonAtomic } from "./json-file.ts";
 import { type LogWriter, writeStructuredLog } from "./log.ts";
 
 /** Bounded reason codes; prompts and file contents are never recorded. */
@@ -334,9 +335,7 @@ export class AbuseGate {
       blocks: [...this.blocks.values()],
       grants: [...this.grants.values()],
     };
-    const temporary = `${path}.${process.pid}.tmp`;
-    writeFileSync(temporary, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
-    renameSync(temporary, path);
+    writeJsonAtomic(path, state);
   }
 }
 

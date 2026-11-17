@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { quarantineFile, writeJsonAtomic } from "./json-file.ts";
 import { writeStructuredLog } from "./log.ts";
 
 export interface Observation {
@@ -92,8 +93,7 @@ export class AutomationService {
       for (const item of (file as { automations: Automation[] }).automations)
         this.items.set(item.id, item);
     } catch {
-      const movedTo = `${path}.corrupt-${Date.now()}`;
-      renameSync(path, movedTo);
+      const movedTo = quarantineFile(path);
       writeStructuredLog({
         event: "operator_error",
         component: "automations",
@@ -212,13 +212,7 @@ export class AutomationService {
     return item;
   }
   private save(): void {
-    const temporary = `${this.path}.${process.pid}.tmp`;
-    writeFileSync(
-      temporary,
-      `${JSON.stringify({ version: 1, automations: [...this.items.values()] }, null, 2)}\n`,
-      { mode: 0o600 },
-    );
-    renameSync(temporary, this.path);
+    writeJsonAtomic(this.path, { version: 1, automations: [...this.items.values()] });
     this.retryNotBefore = 0;
   }
   private arm(): void {

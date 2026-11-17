@@ -11,6 +11,7 @@ import {
   type AgentAdmission,
   type AgentAttachment,
   type AgentCommand,
+  type AgentConversationContext,
   type AgentRunObserver,
   type CancellableAgentBackend,
   type ConversationDetails,
@@ -239,6 +240,14 @@ function boundedLocalText(text: string, maxCharacters: number): string {
 /** Mentions a reply may preserve before checking earlier thread messages. */
 function requestUserMentions(message: InboundSlackMessage): ReadonlySet<string> {
   return new Set([...slackUserMentions(message.prompt), `<@${message.requesterId}>`]);
+}
+
+/** Returns a counter that throws `message` once it is called more than `max` times. */
+function perRequestLimit(max: number, message: string): () => void {
+  let count = 0;
+  return () => {
+    if (++count > max) throw new Error(message);
+  };
 }
 
 function slackDestination(conversation: string): { channel: string; thread_ts?: string } {
@@ -1554,12 +1563,6 @@ export class SlackAgent {
         : await this.options.agent.handleCommand(id, message.requesterId, command, observer);
       return { outcome: "success", finalOutput: output };
     }
-    let directMessages = 0;
-    let scheduleChanges = 0;
-    let automationChanges = 0;
-    const countScheduleChange = () => {
-      if (++scheduleChanges > 5) throw new Error("At most 5 schedule changes per request");
-    };
     const sharedChannel = !message.directMessage;
     const reviser = sharedChannel ? channelReplyReviser(requestUserMentions(message)) : undefined;
     const request = {
@@ -1583,106 +1586,83 @@ export class SlackAgent {
         : {}),
       ...(attachments.length > 0 ? { attachments } : {}),
       ...(message.budget ? { budget: message.budget } : {}),
-      context: {
-        ...(message.threadTs
-          ? {
-              readThreadHistory: (options: ThreadHistoryOptions, signal?: AbortSignal) =>
-                this.readThreadHistoryPage(message.channel, message.threadTs!, options, signal),
-            }
-          : {}),
-        ...(this.options.schedules
-          ? {
-              schedules: {
-                list: () =>
-                  this.options.schedules!.list(
-                    message.requesterId,
-                    this.options.operatorUserIds?.has(message.requesterId),
-                  ),
-                create: (input: import("./schedules.ts").ScheduleInput) => {
-                  countScheduleChange();
-                  return this.options.schedules!.create(
-                    { ...input, userId: input.userId || message.requesterId },
-                    message.requesterId,
-                  );
-                },
-                update: (scheduleId: string, input: import("./schedules.ts").ScheduleInput) => {
-                  countScheduleChange();
-                  return this.options.schedules!.update(
-                    scheduleId,
-                    input,
-                    message.requesterId,
-                    this.options.operatorUserIds?.has(message.requesterId),
-                  );
-                },
-                cancel: (scheduleId: string) => {
-                  countScheduleChange();
-                  return this.options.schedules!.cancel(
-                    scheduleId,
-                    message.requesterId,
-                    this.options.operatorUserIds?.has(message.requesterId),
-                  );
-                },
-              },
-            }
-          : {}),
-        ...(this.options.automations
-          ? {
-              automations: {
-                list: () =>
-                  this.options.automations!.list(
-                    message.requesterId,
-                    this.options.operatorUserIds?.has(message.requesterId),
-                  ),
-                create: (input: import("./automations.ts").AutomationInput) => {
-                  if (++automationChanges > 5)
-                    throw new Error("At most 5 automation changes per request");
-                  return this.options.automations!.create(input, message.requesterId);
-                },
-                pause: (automationId: string) => {
-                  if (++automationChanges > 5)
-                    throw new Error("At most 5 automation changes per request");
-                  return this.options.automations!.pause(
-                    automationId,
-                    message.requesterId,
-                    this.options.operatorUserIds?.has(message.requesterId),
-                  );
-                },
-                resume: (automationId: string) => {
-                  if (++automationChanges > 5)
-                    throw new Error("At most 5 automation changes per request");
-                  return this.options.automations!.resume(
-                    automationId,
-                    message.requesterId,
-                    this.options.operatorUserIds?.has(message.requesterId),
-                  );
-                },
-                cancel: (automationId: string) => {
-                  if (++automationChanges > 5)
-                    throw new Error("At most 5 automation changes per request");
-                  return this.options.automations!.cancel(
-                    automationId,
-                    message.requesterId,
-                    this.options.operatorUserIds?.has(message.requesterId),
-                  );
-                },
-              },
-            }
-          : {}),
-        sendDirectMessage: async (directMessage: DirectMessage, signal?: AbortSignal) => {
-          if (++directMessages > MAX_DIRECT_MESSAGES_PER_REQUEST) {
-            throw new Error(
-              `At most ${MAX_DIRECT_MESSAGES_PER_REQUEST} direct messages can be sent per request`,
-            );
-          }
-          return this.sendDirectMessage(directMessage, message.requesterId, signal);
-        },
-      },
+      context: this.requestContext(message),
     };
     const output = admission
       ? await this.options.agent.run(request, observer, admission)
       : await this.options.agent.run(request, observer);
     const detail = reviser?.detail();
     return { outcome: "success", finalOutput: output, ...(detail !== undefined ? { detail } : {}) };
+  }
+
+  /** Requester-scoped tool actions for one agent request, each capped per request. */
+  private requestContext(message: InboundSlackMessage): AgentConversationContext {
+    const { channel, threadTs, requesterId } = message;
+    const { schedules, automations } = this.options;
+    const operator = this.options.operatorUserIds?.has(requesterId);
+    const countScheduleChange = perRequestLimit(5, "At most 5 schedule changes per request");
+    const countAutomationChange = perRequestLimit(5, "At most 5 automation changes per request");
+    const countDirectMessage = perRequestLimit(
+      MAX_DIRECT_MESSAGES_PER_REQUEST,
+      `At most ${MAX_DIRECT_MESSAGES_PER_REQUEST} direct messages can be sent per request`,
+    );
+    return {
+      ...(threadTs
+        ? {
+            readThreadHistory: (options, signal) =>
+              this.readThreadHistoryPage(channel, threadTs, options, signal),
+          }
+        : {}),
+      ...(schedules
+        ? {
+            schedules: {
+              list: () => schedules.list(requesterId, operator),
+              create: (input) => {
+                countScheduleChange();
+                return schedules.create(
+                  { ...input, userId: input.userId || requesterId },
+                  requesterId,
+                );
+              },
+              update: (scheduleId, input) => {
+                countScheduleChange();
+                return schedules.update(scheduleId, input, requesterId, operator);
+              },
+              cancel: (scheduleId) => {
+                countScheduleChange();
+                return schedules.cancel(scheduleId, requesterId, operator);
+              },
+            },
+          }
+        : {}),
+      ...(automations
+        ? {
+            automations: {
+              list: () => automations.list(requesterId, operator),
+              create: (input) => {
+                countAutomationChange();
+                return automations.create(input, requesterId);
+              },
+              pause: (automationId) => {
+                countAutomationChange();
+                return automations.pause(automationId, requesterId, operator);
+              },
+              resume: (automationId) => {
+                countAutomationChange();
+                return automations.resume(automationId, requesterId, operator);
+              },
+              cancel: (automationId) => {
+                countAutomationChange();
+                return automations.cancel(automationId, requesterId, operator);
+              },
+            },
+          }
+        : {}),
+      sendDirectMessage: async (directMessage, signal) => {
+        countDirectMessage();
+        return this.sendDirectMessage(directMessage, requesterId, signal);
+      },
+    };
   }
 
   private isExpectedAgentError(error: unknown): boolean {

@@ -1,4 +1,5 @@
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { quarantineFile, writeJsonAtomic } from "./json-file.ts";
 
 const REPLY_WINDOW_MS = 24 * 60 * 60 * 1_000;
 const MAX_PENDING_THREADS = 500;
@@ -32,7 +33,7 @@ export class ThreadReplyStore {
       this.loadEntries(state.owners ?? [], this.owners);
     } catch {
       try {
-        renameSync(path, `${path}.corrupt-${Date.now()}`);
+        quarantineFile(path);
       } catch {}
       this.pending.clear();
       this.owners.clear();
@@ -100,16 +101,8 @@ export class ThreadReplyStore {
 
   private save(): void {
     if (!this.path) return;
-    const temporary = `${this.path}.${process.pid}.tmp`;
     try {
-      writeFileSync(
-        temporary,
-        `${JSON.stringify({ pending: [...this.pending], owners: [...this.owners] }, null, 2)}\n`,
-        {
-          mode: 0o600,
-        },
-      );
-      renameSync(temporary, this.path);
+      writeJsonAtomic(this.path, { pending: [...this.pending], owners: [...this.owners] });
     } catch {
       // Keep routing in memory if the state directory temporarily becomes unavailable.
     }
