@@ -1,4 +1,5 @@
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { quarantineFile, writeJsonAtomic } from "./json-file.ts";
 
 const STORE_VERSION = 1;
 const MAX_PROCESSED_MESSAGES = 500;
@@ -74,9 +75,8 @@ export class SlackCatchUpStore {
         ),
       };
     } catch {
-      const movedTo = `${this.path}.corrupt-${Date.now()}`;
       try {
-        renameSync(this.path, movedTo);
+        quarantineFile(this.path);
       } catch {}
       const initial: StoredCatchUpState = {
         version: STORE_VERSION,
@@ -90,8 +90,6 @@ export class SlackCatchUpStore {
   }
 
   private save(): void {
-    const temporary = `${this.path}.${process.pid}.tmp`;
-    writeFileSync(temporary, `${JSON.stringify(this.state, null, 2)}\n`, { mode: 0o600 });
-    renameSync(temporary, this.path);
+    writeJsonAtomic(this.path, this.state);
   }
 }

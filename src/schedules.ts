@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { DirectMessage } from "./agent.ts";
 import { MAX_DIRECT_MESSAGE_CHARACTERS } from "./direct-message-tool.ts";
+import { quarantineFile, writeJsonAtomic } from "./json-file.ts";
 import { writeStructuredLog } from "./log.ts";
 
 export type Recurrence = { time: string; timezone: string; weekdays?: number[] };
@@ -157,8 +158,7 @@ export class ScheduleService {
         this.items.set(item.id, item);
     } catch {
       // Preserve unreadable state for operator recovery rather than silently overwriting it.
-      const movedTo = `${path}.corrupt-${Date.now()}`;
-      renameSync(path, movedTo);
+      const movedTo = quarantineFile(path);
       writeStructuredLog({
         event: "operator_error",
         component: "schedules",
@@ -288,13 +288,7 @@ export class ScheduleService {
   }
 
   private save(): void {
-    const temporary = `${this.path}.${process.pid}.tmp`;
-    writeFileSync(
-      temporary,
-      `${JSON.stringify({ version: 1, schedules: [...this.items.values()] }, null, 2)}\n`,
-      { mode: 0o600 },
-    );
-    renameSync(temporary, this.path);
+    writeJsonAtomic(this.path, { version: 1, schedules: [...this.items.values()] });
     this.retryNotBefore = 0;
   }
 

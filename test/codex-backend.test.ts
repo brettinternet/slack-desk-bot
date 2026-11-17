@@ -1,9 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { AgentBudgetExceededError, QueuedAgentBackend, type ToolUseKind } from "../src/agent.ts";
 import {

@@ -1,4 +1,5 @@
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { quarantineFile, writeJsonAtomic } from "./json-file.ts";
 
 const STORE_VERSION = 1;
 
@@ -47,15 +48,13 @@ export class ConversationStore<T> {
       version: STORE_VERSION,
       conversations: Object.fromEntries(mappings),
     };
-    const temporary = `${this.path}.${process.pid}.tmp`;
-    writeFileSync(temporary, `${JSON.stringify(contents, null, 2)}\n`, { mode: 0o600 });
-    renameSync(temporary, this.path);
+    writeJsonAtomic(this.path, contents);
   }
 
   private quarantine(reason: string): void {
-    const movedTo = `${this.path}.corrupt-${Date.now()}`;
+    let movedTo: string;
     try {
-      renameSync(this.path, movedTo);
+      movedTo = quarantineFile(this.path);
     } catch {
       return;
     }

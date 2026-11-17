@@ -34,7 +34,7 @@ import {
 } from "./claude-backend.ts";
 import { loadConfig, type Config } from "./config.ts";
 import { isConversationStoreCorrupt } from "./conversation-store.ts";
-import { defaultSessionDirectory, PI_RESOURCE_POLICY_DESCRIPTION } from "./pi-backend.ts";
+import { PI_RESOURCE_POLICY_DESCRIPTION } from "./pi-backend.ts";
 import { applyServicePiModel } from "./service-pi-settings.ts";
 
 export type DoctorStatus = "pass" | "fail" | "warning";

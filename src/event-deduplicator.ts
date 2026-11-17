@@ -1,4 +1,5 @@
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { quarantineFile, writeJsonAtomic } from "./json-file.ts";
 
 const DEFAULT_TTL_MS = 10 * 60_000;
 const STORE_VERSION = 1;
@@ -63,7 +64,7 @@ export class EventDeduplicator {
       }
     } catch {
       try {
-        renameSync(this.statePath, `${this.statePath}.corrupt-${Date.now()}`);
+        quarantineFile(this.statePath);
       } catch {}
     }
   }
@@ -74,10 +75,8 @@ export class EventDeduplicator {
       version: STORE_VERSION,
       expirations: [...this.expirations].map(([id, expiresAt]) => ({ id, expiresAt })),
     };
-    const temporary = `${this.statePath}.${process.pid}.tmp`;
     try {
-      writeFileSync(temporary, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
-      renameSync(temporary, this.statePath);
+      writeJsonAtomic(this.statePath, state);
     } catch {}
   }
 }
