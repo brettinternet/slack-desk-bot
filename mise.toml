@@ -8,11 +8,11 @@ enter = [
 ]
 
 [tools]
-bun = "1.4.2"
+bun = "1.4.4"
 colima = "latest"
 docker-cli = "latest"
 lima = "latest"
-prettier = "3.9.6"
+prettier = "3.10.1"
 gitleaks = "latest"
 lefthook = "latest"
 task = "latest"

@@ -1,5 +1,5 @@
 diff --git a/dist/src/SlackWebSocket.js b/dist/src/SlackWebSocket.js
-index 1e38e34650c34b8cd78e9fc7e76ae3b611a16c91..da9ef481606aeecf91588b3f488a5bb4f703a673 100644
+index a58d731f8c5e8c426cea6ac4a7116afe6f68effa..4482aa547979a70377b8919754abe40d7149a40c 100644
 --- a/dist/src/SlackWebSocket.js
 +++ b/dist/src/SlackWebSocket.js
 @@ -35,7 +35,7 @@ var __importStar = (this && this.__importStar) || (function () {
@@ -12,11 +12,11 @@ index 1e38e34650c34b8cd78e9fc7e76ae3b611a16c91..da9ef481606aeecf91588b3f488a5bb4
  const logger_1 = __importStar(require("./logger"));
  exports.WS_READY_STATES = ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'];
 diff --git a/dist/src/SocketModeClient.js b/dist/src/SocketModeClient.js
-index 1809f52fba621ab556098d4b03c04fee898736e5..5961e32cc2f34886b8d1716497aae9b043c6773b 100644
+index b4d9fce06d7f3516912946c083e4d55ee343b4e1..ef227f6f490ebd263b1a54e9d1e226275272cf2f 100644
 --- a/dist/src/SocketModeClient.js
 +++ b/dist/src/SocketModeClient.js
-@@ -39,7 +39,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
- exports.SocketModeClient = void 0;
+@@ -40,7 +40,7 @@ exports.SocketModeClient = void 0;
+ const promises_1 = require("node:timers/promises");
  const web_api_1 = require("@slack/web-api");
  const eventemitter3_1 = require("eventemitter3");
 -const undici_1 = require("undici");

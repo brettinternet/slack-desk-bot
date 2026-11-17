@@ -36,7 +36,7 @@ describe("configuration documents", () => {
     expect(build?.with?.platforms).toContain("linux/amd64,linux/arm64");
 
     const dockerfile = await readFile("Dockerfile", "utf8");
-    expect(dockerfile).toContain("FROM oven/bun:1.4.2-slim");
+    expect(dockerfile).toContain("FROM oven/bun:1.4.4-slim");
     expect(dockerfile).toContain("bun install --frozen-lockfile --production");
     expect(dockerfile).toContain("ca-certificates git gh");
     expect(dockerfile).toContain("USER bun");
