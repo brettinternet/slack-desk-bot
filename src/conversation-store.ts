@@ -30,7 +30,12 @@ export class ConversationStore<T> {
     if (!existsSync(this.path)) return mappings;
     try {
       const stored = JSON.parse(readFileSync(this.path, "utf8")) as StoredFile<T>;
-      if (stored.version !== STORE_VERSION || !stored.conversations) {
+      if (
+        stored.version !== STORE_VERSION ||
+        !stored.conversations ||
+        typeof stored.conversations !== "object" ||
+        Array.isArray(stored.conversations)
+      ) {
         throw new Error(`unsupported store version ${String(stored.version)}`);
       }
       for (const [conversationId, mapping] of Object.entries(stored.conversations)) {
@@ -67,7 +72,12 @@ export function isConversationStoreCorrupt(path: string): boolean {
   if (!existsSync(path)) return false;
   try {
     const stored = JSON.parse(readFileSync(path, "utf8")) as StoredFile<unknown>;
-    return stored.version !== STORE_VERSION || !stored.conversations;
+    return (
+      stored.version !== STORE_VERSION ||
+      !stored.conversations ||
+      typeof stored.conversations !== "object" ||
+      Array.isArray(stored.conversations)
+    );
   } catch {
     return true;
   }
