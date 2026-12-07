@@ -18,6 +18,7 @@ export interface Config {
   agentBackend: AgentBackendKind;
   agentMode: AgentMode;
   agentCommandMode: AgentCommandMode;
+  enableRepoFun?: boolean;
   instructions?: string;
   codexExecutable?: string;
   codexHome?: string;
@@ -65,6 +66,14 @@ function required(environment: NodeJS.ProcessEnv, name: string): string {
 
 function optional(environment: NodeJS.ProcessEnv, name: string): string | undefined {
   return environment[name]?.trim() || undefined;
+}
+
+function optionalBoolean(environment: NodeJS.ProcessEnv, name: string, fallback = false): boolean {
+  const configured = environment[name]?.trim().toLowerCase();
+  if (!configured) return fallback;
+  if (configured === "true" || configured === "1") return true;
+  if (configured === "false" || configured === "0") return false;
+  throw new Error(`${name} must be true or false`);
 }
 
 function positiveInteger(environment: NodeJS.ProcessEnv, name: string, fallback: number): number {
@@ -131,6 +140,7 @@ export function loadConfig(environment: NodeJS.ProcessEnv = process.env): Config
   const agentBackend = environment.SLACK_AGENT_BACKEND?.trim() || "pi";
   const agentMode = environment.SLACK_AGENT_MODE?.trim() || "read-only";
   const agentCommandMode = environment.SLACK_AGENT_COMMAND_MODE?.trim() || "off";
+  const enableRepoFun = optionalBoolean(environment, "SLACK_AGENT_ENABLE_REPO_FUN", false);
   const codexExecutable = optional(environment, "SLACK_CODEX_EXECUTABLE");
   const codexHome = optional(environment, "SLACK_CODEX_HOME");
   const claudeExecutable = optional(environment, "SLACK_CLAUDE_EXECUTABLE");
@@ -250,6 +260,7 @@ export function loadConfig(environment: NodeJS.ProcessEnv = process.env): Config
     agentBackend,
     agentMode,
     agentCommandMode,
+    enableRepoFun,
     instructions: loadInstructions(environment),
     codexExecutable,
     codexHome: codexHome ? resolve(codexHome) : undefined,

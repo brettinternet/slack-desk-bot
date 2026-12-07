@@ -48,7 +48,9 @@ export const BACKENDS: Record<AgentBackendKind, BackendDefinition> = {
           identityResolver: new GitSlackIdentityResolver(() =>
             loadSlackUsers(config.slackBotToken),
           ),
+          enableRepoFun: config.enableRepoFun,
         },
+        schedulesEnabled: true,
         mcpProvider:
           options?.mcpProvider ??
           (config.mcp ? new McpContextProvider(config.mcp.config) : undefined),

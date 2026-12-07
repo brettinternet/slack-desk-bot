@@ -108,7 +108,6 @@ describe("Pi configuration", () => {
       "find",
       "ls",
       "git_inspect",
-      "repo_fun",
       "system_info",
     ]);
     expect(toolsForMode("read-write", "brokered")).toEqual([
@@ -119,27 +118,94 @@ describe("Pi configuration", () => {
       "edit",
       "write",
       "git_inspect",
-      "repo_fun",
       "system_info",
+    ]);
+    expect(toolsForMode("read-only", "brokered", [], { enableRepoFun: true })).toEqual([
+      "read",
+      "grep",
+      "find",
+      "ls",
+      "git_inspect",
+      "system_info",
+      "repo_fun",
     ]);
   });
 
-  test("loads only the service-owned broker when explicitly enabled", async () => {
+  test("loads only the service-owned broker when explicitly enabled and gates repo_fun behind opt-in", async () => {
     const disabled = createPiResources(process.cwd());
     const enabled = createPiResources(process.cwd(), { commandMode: "brokered" });
+    const withFun = createPiResources(process.cwd(), {
+      commandMode: "brokered",
+      brokeredToolsOptions: { enableRepoFun: true },
+    });
     await disabled.resourceLoader.reload();
     await enabled.resourceLoader.reload();
+    await withFun.resourceLoader.reload();
 
     expect(
       disabled.resourceLoader
         .getExtensions()
         .extensions.some((extension) => extension.path === "<inline:slack-brokered-tools>"),
     ).toBe(false);
-    expect(
-      enabled.resourceLoader
+    const defaultBroker = enabled.resourceLoader
+      .getExtensions()
+      .extensions.find((extension) => extension.path === "<inline:slack-brokered-tools>");
+    expect(defaultBroker).toBeDefined();
+    expect([...defaultBroker!.tools.keys()].sort()).toEqual(["git_inspect", "system_info"]);
+    expect(enabled.allowedTools).not.toContain("repo_fun");
+
+    const funBroker = withFun.resourceLoader
+      .getExtensions()
+      .extensions.find((extension) => extension.path === "<inline:slack-brokered-tools>");
+    expect([...funBroker!.tools.keys()].sort()).toEqual(["git_inspect", "repo_fun", "system_info"]);
+    expect(withFun.allowedTools).toContain("repo_fun");
+  });
+
+  test("registers only conversation-applicable Slack tools in PiBackend sessions", async () => {
+    const sessionDir = mkdtempSync(join(tmpdir(), "slack-pi-session-tools-"));
+    temporaryDirectories.push(sessionDir);
+
+    const withoutSchedules = new PiBackend(process.cwd(), {
+      sessionDir,
+      conversationStorePath: testConversationStorePath(),
+      commandMode: "brokered",
+    });
+    const withSchedules = new PiBackend(process.cwd(), {
+      sessionDir,
+      conversationStorePath: testConversationStorePath(),
+      commandMode: "brokered",
+      schedulesEnabled: true,
+    });
+
+    try {
+      const dmNoSchedules = await withoutSchedules.createConversationResources("dm:D123");
+      await dmNoSchedules.resourceLoader.reload();
+      expect(dmNoSchedules.allowedTools).not.toContain("slack_thread_history");
+      expect(dmNoSchedules.allowedTools).not.toContain("slack_manage_schedules");
+      expect(dmNoSchedules.allowedTools).not.toContain("repo_fun");
+      const dmExtensions = dmNoSchedules.resourceLoader
         .getExtensions()
-        .extensions.some((extension) => extension.path === "<inline:slack-brokered-tools>"),
-    ).toBe(true);
+        .extensions.map((extension) => extension.path);
+      expect(dmExtensions).not.toContain("<inline:slack-thread-history-tool>");
+      expect(dmExtensions).not.toContain("<inline:slack-schedule-tool>");
+
+      const threadWithSchedules = await withSchedules.createConversationResources("C123:1700.1");
+      await threadWithSchedules.resourceLoader.reload();
+      expect(threadWithSchedules.allowedTools).toContain("slack_thread_history");
+      expect(threadWithSchedules.allowedTools).toContain("slack_manage_schedules");
+      const threadExtensions = threadWithSchedules.resourceLoader
+        .getExtensions()
+        .extensions.map((extension) => extension.path);
+      expect(threadExtensions).toContain("<inline:slack-thread-history-tool>");
+      expect(threadExtensions).toContain("<inline:slack-schedule-tool>");
+
+      const dmWithSchedules = await withSchedules.createConversationResources("dm:D123");
+      expect(dmWithSchedules.allowedTools).not.toContain("slack_thread_history");
+      expect(dmWithSchedules.allowedTools).toContain("slack_manage_schedules");
+    } finally {
+      withoutSchedules.dispose();
+      withSchedules.dispose();
+    }
   });
 
   test("loads the conversation-scoped thread history tool when configured", async () => {

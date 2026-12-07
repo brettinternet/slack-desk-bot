@@ -159,6 +159,16 @@ describe("brokered command process", () => {
         timeoutMs: 10,
       }),
     ).rejects.toThrow("timed out");
+    const exactLimit = await executeBrokeredCommand({
+      executable: process.execPath,
+      arguments: [
+        "-e",
+        'for (let i = 0; i < 64; i++) process.stdout.write("a".repeat(16 * 1024));',
+      ],
+      cwd: workspace,
+    });
+    expect(exactLimit.stdout.length).toBe(1024 * 1024);
+
     await expect(
       executeBrokeredCommand({
         executable: process.execPath,
@@ -222,6 +232,81 @@ describe("Git inspection broker", () => {
     ).toContain("Initial commit");
     expect(await runGitInspection({ action: "stats" }, workspace)).toContain("Tracked files: 1");
     expect(await runGitInspection({ action: "hotspots" }, workspace)).toContain("visible.ts");
+  });
+
+  test("uses git shortlog for contributors and identities and bounds history-scanning actions with truncation notes", async () => {
+    const workspace = initializeRepository();
+    const repoRoot = realpathSync(workspace);
+    const shortlogCalls: string[][] = [];
+    const shortlogExecute: BrokeredCommandExecutor = async (spec) => {
+      if (spec.arguments.includes("--show-toplevel")) return successful(`${repoRoot}\n`);
+      if (spec.arguments.includes("config")) return successful("");
+      shortlogCalls.push(spec.arguments);
+      return successful(
+        "    12\tAlice <alice@example.com>\n     3\tAlice Smith <alice@example.com>\n     2\tBob <bob@example.com>\n",
+      );
+    };
+
+    const contributors = await runGitInspection(
+      { action: "contributors" },
+      workspace,
+      undefined,
+      shortlogExecute,
+    );
+    const identities = await runGitInspection(
+      { action: "identities" },
+      workspace,
+      undefined,
+      shortlogExecute,
+    );
+
+    expect(contributors).toContain("15\tAlice");
+    expect(contributors).toContain("2\tBob");
+    expect(identities).toContain("Alice <alice@example.com> → unresolved");
+    expect(identities).toContain("Bob <bob@example.com> → unresolved");
+    expect(shortlogCalls.length).toBe(2);
+    for (const args of shortlogCalls) {
+      expect(args).toContain("shortlog");
+      expect(args).toContain("--summary");
+      expect(args).toContain("--numbered");
+      expect(args).toContain("--email");
+      expect(args).toContain("HEAD");
+      expect(args).not.toContain("--name-only");
+    }
+
+    const logArgsSeen: string[][] = [];
+    const oversizedLog = Array.from(
+      { length: 501 },
+      (_, index) =>
+        `@@@${index.toString(16).padStart(8, "0")}\t${1_700_000_000 + index}\tAlice\talice@example.com\nvisible.ts`,
+    ).join("\n");
+    const boundedExecute: BrokeredCommandExecutor = async (spec) => {
+      if (spec.arguments.includes("--show-toplevel")) return successful(`${repoRoot}\n`);
+      if (spec.arguments.includes("config")) return successful("");
+      if (spec.arguments.includes("ls-files")) return successful("visible.ts\0");
+      if (spec.arguments.includes("rev-list")) return successful("00000001\n");
+      if (spec.arguments.includes("show")) return successful("00000001 2025-01-01 Alice — init\n");
+      if (spec.arguments.includes("log")) {
+        logArgsSeen.push(spec.arguments);
+        if (spec.arguments.includes("--format=%s")) return successful("long subject\n");
+        return successful(`${oversizedLog}\n`);
+      }
+      return successful("");
+    };
+
+    const [codeAge, oldestFiles, trivia] = await Promise.all([
+      runGitInspection({ action: "code_age" }, workspace, undefined, boundedExecute),
+      runGitInspection({ action: "oldest_files" }, workspace, undefined, boundedExecute),
+      runGitInspection({ action: "contributor_trivia" }, workspace, undefined, boundedExecute),
+    ]);
+
+    expect(codeAge).toContain("Note: history scan truncated to the latest 500 commits.");
+    expect(oldestFiles).toContain("Note: history scan truncated to the latest 500 commits.");
+    expect(trivia).toContain("Note: history scan truncated to the latest 500 commits.");
+    expect(logArgsSeen.length).toBeGreaterThanOrEqual(4);
+    for (const args of logArgsSeen) {
+      expect(args.some((arg) => arg.startsWith("--max-count="))).toBe(true);
+    }
   });
 
   test("maps canonical commit emails to Slack users in contributor reports", async () => {

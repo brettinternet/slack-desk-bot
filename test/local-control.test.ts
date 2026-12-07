@@ -565,7 +565,22 @@ describe("local conversation control", () => {
     const client = await ProtocolClient.connect(path);
     client.socket.write("not json\n");
     expect((await client.next()).ok).toBe(false);
-    client.socket.write(`${"x".repeat(MAX_LOCAL_FRAME_BYTES + 1)}\n`);
+
+    // Exact MAX_LOCAL_FRAME_BYTES frame delivered across multiple chunks succeeds.
+    const prefix = '{"v":1,"requestId":"chunked","type":"list"';
+    const padded = `${prefix}${" ".repeat(MAX_LOCAL_FRAME_BYTES - prefix.length - 1)}}`;
+    expect(Buffer.byteLength(padded)).toBe(MAX_LOCAL_FRAME_BYTES);
+    for (let offset = 0; offset < padded.length; offset += 4096) {
+      client.socket.write(padded.slice(offset, offset + 4096));
+    }
+    client.socket.write("\n");
+    const chunkedResponse = await client.next();
+    expect(chunkedResponse.ok).toBe(true);
+    expect(chunkedResponse.requestId).toBe("chunked");
+
+    // Exceeding MAX_LOCAL_FRAME_BYTES across chunks without a newline is rejected.
+    client.socket.write("x".repeat(MAX_LOCAL_FRAME_BYTES / 2));
+    client.socket.write("x".repeat(MAX_LOCAL_FRAME_BYTES / 2 + 1));
     expect((await client.next()).error).toContain("maximum size");
     client.socket.destroy();
     await server.stop();

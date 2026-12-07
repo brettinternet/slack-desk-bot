@@ -47,13 +47,15 @@ import {
 import { workspacePolicy } from "./workspace-policy.ts";
 
 const READ_ONLY_TOOLS = ["read", "grep", "find", "ls"];
-const BROKERED_TOOLS = ["git_inspect", "repo_fun", "system_info"];
+const BROKERED_TOOLS = ["git_inspect", "system_info"];
+const REPO_FUN_TOOL = "repo_fun";
 /** Tools that stay inside the workspace or this Slack conversation; any other tool is research. */
 const LOCAL_TOOLS = new Set([
   ...READ_ONLY_TOOLS,
   "edit",
   "write",
   ...BROKERED_TOOLS,
+  REPO_FUN_TOOL,
   THREAD_HISTORY_TOOL,
   DIRECT_MESSAGE_TOOL,
   SCHEDULE_TOOL,
@@ -66,10 +68,16 @@ export function toolsForMode(
   mode: AgentMode,
   commandMode: AgentCommandMode = "off",
   contextTools: readonly string[] = [],
+  options: { enableRepoFun?: boolean } = {},
 ): string[] {
   const fileTools = mode === "read-write" ? [...READ_ONLY_TOOLS, "edit", "write"] : READ_ONLY_TOOLS;
-  const localTools = commandMode === "brokered" ? [...fileTools, ...BROKERED_TOOLS] : fileTools;
-  return [...localTools, ...contextTools];
+  const brokered =
+    commandMode === "brokered"
+      ? options.enableRepoFun
+        ? [...BROKERED_TOOLS, REPO_FUN_TOOL]
+        : BROKERED_TOOLS
+      : [];
+  return [...fileTools, ...brokered, ...contextTools];
 }
 const SESSION_NAME_PREFIX = "slack-agent:";
 const DEFAULT_MAX_ACTIVE_SESSIONS = 32;
@@ -106,6 +114,7 @@ export interface PiBackendOptions {
   commandMode?: AgentCommandMode;
   brokeredToolsOptions?: BrokeredToolsOptions;
   mcpProvider?: McpContextProvider;
+  schedulesEnabled?: boolean;
   automationKinds?: readonly AutomationKind[];
   github?: GitHubPrAccess;
 }
@@ -236,7 +245,9 @@ export function createPiResources(workspace: string, options: PiResourceOptions 
     ...(options.automationActions ? [AUTOMATION_TOOL] : []),
     ...(options.github ? [GITHUB_PR_TOOL] : []),
   ];
-  const allowedTools = toolsForMode(options.mode ?? "read-only", commandMode, contextToolNames);
+  const allowedTools = toolsForMode(options.mode ?? "read-only", commandMode, contextToolNames, {
+    enableRepoFun: options.brokeredToolsOptions?.enableRepoFun,
+  });
   const settingsManager = SettingsManager.create(workspace, agentDir, { projectTrusted: false });
   const resourceLoader = new DefaultResourceLoader({
     cwd: workspace,
@@ -263,7 +274,7 @@ export function createPiResources(workspace: string, options: PiResourceOptions 
     noSkills: true,
     noPromptTemplates: true,
   });
-  return { agentDir, settingsManager, resourceLoader };
+  return { agentDir, settingsManager, resourceLoader, allowedTools };
 }
 
 /**
@@ -363,8 +374,9 @@ export class PiBackend implements AgentBackend {
     { conversationId, prompt, attachments, context, signal }: AgentRequest,
     observer?: AgentRunObserver,
   ): Promise<string> {
-    const entry = this.cachedSessionFor(conversationId);
+    if (this.disposed) throw new Error("Pi backend is disposed");
     if (context) this.activeContexts.set(conversationId, context);
+    const entry = this.cachedSessionFor(conversationId);
     entry.activeRuns++;
     entry.lastUsedAt = this.now();
 
@@ -490,37 +502,39 @@ export class PiBackend implements AgentBackend {
     return session;
   }
 
-  private async createSession(
-    sessionManager: SessionManager,
-    conversationId: string,
-  ): Promise<AgentSession> {
-    if (this.options.sessionFactory) return this.options.sessionFactory(sessionManager);
-
+  async createConversationResources(conversationId: string) {
     const mode = this.options.mode ?? "read-only";
     const commandMode = this.options.commandMode ?? "off";
     const mcpCatalog = await this.options.mcpProvider?.catalog();
-    const { settingsManager, resourceLoader } = createPiResources(this.workspace, {
+    const isDirectMessage = conversationId.startsWith("dm:");
+    const schedulesEnabled =
+      this.options.schedulesEnabled ?? Boolean(this.activeContexts.get(conversationId)?.schedules);
+    return createPiResources(this.workspace, {
       instructions: this.options.instructions,
       mode,
       commandMode,
       brokeredToolsOptions: this.options.brokeredToolsOptions,
       mcpProvider: this.options.mcpProvider,
       mcpCatalog,
-      threadHistoryReader: (options, signal) => {
-        const reader = this.activeContexts.get(conversationId)?.readThreadHistory;
-        if (!reader) throw new Error("Slack thread history is unavailable for this request");
-        return reader(options, signal);
-      },
+      threadHistoryReader: isDirectMessage
+        ? undefined
+        : (options, signal) => {
+            const reader = this.activeContexts.get(conversationId)?.readThreadHistory;
+            if (!reader) throw new Error("Slack thread history is unavailable for this request");
+            return reader(options, signal);
+          },
       directMessageSender: (message, signal) => {
         const send = this.activeContexts.get(conversationId)?.sendDirectMessage;
         if (!send) throw new Error("Slack direct messages are unavailable for this request");
         return send(message, signal);
       },
-      scheduleActions: () => {
-        const actions = this.activeContexts.get(conversationId)?.schedules;
-        if (!actions) throw new Error("Schedules are unavailable for this request");
-        return actions;
-      },
+      scheduleActions: schedulesEnabled
+        ? () => {
+            const actions = this.activeContexts.get(conversationId)?.schedules;
+            if (!actions) throw new Error("Schedules are unavailable for this request");
+            return actions;
+          }
+        : undefined,
       automationKinds: this.options.automationKinds,
       automationActions: this.options.automationKinds?.length
         ? () => {
@@ -531,20 +545,23 @@ export class PiBackend implements AgentBackend {
         : undefined,
       github: this.options.github,
     });
+  }
+
+  private async createSession(
+    sessionManager: SessionManager,
+    conversationId: string,
+  ): Promise<AgentSession> {
+    if (this.options.sessionFactory) return this.options.sessionFactory(sessionManager);
+
+    const { settingsManager, resourceLoader, allowedTools } =
+      await this.createConversationResources(conversationId);
     await resourceLoader.reload();
     const { session } = await createAgentSession({
       cwd: this.workspace,
       resourceLoader,
       settingsManager,
       sessionManager,
-      tools: toolsForMode(mode, commandMode, [
-        ...(mcpCatalog?.map((tool) => tool.localName) ?? []),
-        THREAD_HISTORY_TOOL,
-        DIRECT_MESSAGE_TOOL,
-        SCHEDULE_TOOL,
-        ...(this.options.automationKinds?.length ? [AUTOMATION_TOOL] : []),
-        ...(this.options.github ? [GITHUB_PR_TOOL] : []),
-      ]),
+      tools: allowedTools,
     });
     return session;
   }

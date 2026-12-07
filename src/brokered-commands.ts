@@ -30,6 +30,8 @@ const COMMAND_TIMEOUT_MS = 10_000;
 const MAX_CAPTURE_BYTES = 1024 * 1024;
 const FORCE_KILL_DELAY_MS = 1_000;
 const MAX_ANALYSIS_FILES = 20_000;
+const MAX_HISTORY_COMMITS = 2_000;
+const MAX_HISTORY_COMMITS_WITH_PATHS = 500;
 const MAX_COUPLING_COMMITS = 500;
 const MAX_COUPLING_FILES_PER_COMMIT = 50;
 const GIT = "/usr/bin/git";
@@ -197,33 +199,40 @@ export function executeBrokeredCommand(
       stdio: ["ignore", "pipe", "pipe"],
       detached: true,
     });
-    let stdout: Buffer<ArrayBufferLike> = Buffer.alloc(0);
-    let stderr: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+    const stdoutChunks: Buffer<ArrayBufferLike>[] = [];
+    const stderrChunks: Buffer<ArrayBufferLike>[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
     let outputExceeded = false;
     let timedOut = false;
     let clearForceKill: (() => void) | undefined;
 
     const append = (
-      current: Buffer<ArrayBufferLike>,
+      chunks: Buffer<ArrayBufferLike>[],
+      currentBytes: number,
       chunk: Buffer<ArrayBufferLike>,
-    ): Buffer<ArrayBufferLike> => {
-      const remaining = MAX_CAPTURE_BYTES - current.length;
+    ): number => {
+      if (chunk.length === 0) return currentBytes;
+      const remaining = MAX_CAPTURE_BYTES - currentBytes;
       if (remaining <= 0) {
         outputExceeded = true;
         signalProcessTree(child, "SIGKILL");
-        return current;
+        return currentBytes;
       }
       if (chunk.length > remaining) {
         outputExceeded = true;
         signalProcessTree(child, "SIGKILL");
+        chunks.push(chunk.subarray(0, remaining));
+        return currentBytes + remaining;
       }
-      return Buffer.concat([current, chunk.subarray(0, remaining)]);
+      chunks.push(chunk);
+      return currentBytes + chunk.length;
     };
     child.stdout.on("data", (chunk: Buffer<ArrayBufferLike>) => {
-      stdout = append(stdout, chunk);
+      stdoutBytes = append(stdoutChunks, stdoutBytes, chunk);
     });
     child.stderr.on("data", (chunk: Buffer<ArrayBufferLike>) => {
-      stderr = append(stderr, chunk);
+      stderrBytes = append(stderrChunks, stderrBytes, chunk);
     });
 
     const stop = () => {
@@ -263,8 +272,8 @@ export function executeBrokeredCommand(
         return;
       }
       resolveCommand({
-        stdout: stdout.toString("utf8"),
-        stderr: stderr.toString("utf8"),
+        stdout: Buffer.concat(stdoutChunks, stdoutBytes).toString("utf8"),
+        stderr: Buffer.concat(stderrChunks, stderrBytes).toString("utf8"),
         code,
         signal: exitSignal,
       });
@@ -741,21 +750,73 @@ async function trackedFiles(
   return files;
 }
 
+interface HistoryScanResult {
+  commits: HistoryCommit[];
+  truncated: boolean;
+  maxCommits: number;
+}
+
+interface ShortlogContributor {
+  author: string;
+  email: string;
+  commits: number;
+}
+
+function withTruncationNote(output: string, truncated: boolean, maxCommits: number): string {
+  return truncated
+    ? `${output}\nNote: history scan truncated to the latest ${maxCommits} commits.`
+    : output;
+}
+
+async function shortlogContributors(
+  repository: string,
+  signal: AbortSignal | undefined,
+  execute: BrokeredCommandExecutor,
+): Promise<ShortlogContributor[]> {
+  const output = await git(
+    repository,
+    ["shortlog", "--summary", "--numbered", "--email", "HEAD"],
+    signal,
+    execute,
+  );
+  const byEmail = new Map<string, ShortlogContributor>();
+  for (const line of output.split("\n")) {
+    const match = /^\s*(\d+)\t(.*?)\s*<([^>]*)>\s*$/.exec(line);
+    if (!match) continue;
+    const commits = Number(match[1]);
+    const author = match[2]!.trim() || "Unknown";
+    const email = match[3]!.trim();
+    const existing = byEmail.get(email);
+    if (existing) {
+      existing.commits += commits;
+    } else {
+      byEmail.set(email, { author, email, commits });
+    }
+  }
+  return [...byEmail.values()].sort(
+    (left, right) => right.commits - left.commits || left.email.localeCompare(right.email),
+  );
+}
+
 async function historyCommits(
   repository: string,
   workspace: string,
   days: number | undefined,
   signal: AbortSignal | undefined,
   execute: BrokeredCommandExecutor,
-): Promise<HistoryCommit[]> {
+  options: { includePaths?: boolean; maxCommits?: number } = {},
+): Promise<HistoryScanResult> {
+  const includePaths = options.includePaths ?? true;
+  const maxCommits =
+    options.maxCommits ?? (includePaths ? MAX_HISTORY_COMMITS_WITH_PATHS : MAX_HISTORY_COMMITS);
   const output = await git(
     repository,
     [
       "log",
+      `--max-count=${maxCommits + 1}`,
       ...(days === undefined ? [] : [`--since=${days}.days`]),
       "--format=@@@%H%x09%ct%x09%aN%x09%aE",
-      "--name-only",
-      "--no-renames",
+      ...(includePaths ? ["--name-only", "--no-renames"] : []),
     ],
     signal,
     execute,
@@ -769,21 +830,30 @@ async function historyCommits(
         .split("\t");
       current = { hash, timestamp: Number(timestamp), author, email, paths: [] };
       commits.push(current);
-    } else if (line && current && !isSensitiveGitPath(line, repository, workspace)) {
+    } else if (
+      includePaths &&
+      line &&
+      current &&
+      !isSensitiveGitPath(line, repository, workspace)
+    ) {
       current.paths.push(line);
     }
   }
-  return commits;
+  const truncated = commits.length > maxCommits;
+  return {
+    commits: truncated ? commits.slice(0, maxCommits) : commits,
+    truncated,
+    maxCommits,
+  };
 }
 
 async function contributorLabels(
   repository: string,
-  commits: readonly HistoryCommit[],
+  entries: ReadonlyArray<{ author: string; email: string }>,
   identityResolver?: GitSlackIdentityResolver,
 ): Promise<Map<string, string>> {
   const authors = new Map<string, { name: string; email: string }>();
-  for (const commit of commits)
-    authors.set(commit.email, { name: commit.author, email: commit.email });
+  for (const entry of entries) authors.set(entry.email, { name: entry.author, email: entry.email });
   const labels = new Map<string, string>();
   await Promise.all(
     [...authors.values()].map(async ({ name, email }) => {
@@ -895,15 +965,31 @@ async function fileAges(
   workspace: string,
   signal: AbortSignal | undefined,
   execute: BrokeredCommandExecutor,
-): Promise<Array<{ path: string; timestamp: number }>> {
+): Promise<{
+  files: Array<{ path: string; timestamp: number }>;
+  truncated: boolean;
+  maxCommits: number;
+}> {
   const files = new Set(await trackedFiles(repository, workspace, signal, execute));
   const ages = new Map<string, number>();
-  for (const commit of await historyCommits(repository, workspace, undefined, signal, execute)) {
+  const { commits, truncated, maxCommits } = await historyCommits(
+    repository,
+    workspace,
+    undefined,
+    signal,
+    execute,
+    { includePaths: true },
+  );
+  for (const commit of commits) {
     for (const path of commit.paths) {
       if (files.has(path) && !ages.has(path)) ages.set(path, commit.timestamp);
     }
   }
-  return [...files].map((path) => ({ path, timestamp: ages.get(path) ?? 0 }));
+  return {
+    files: [...files].map((path) => ({ path, timestamp: ages.get(path) ?? 0 })),
+    truncated,
+    maxCommits,
+  };
 }
 
 async function formatContributorTrivia(
@@ -912,7 +998,14 @@ async function formatContributorTrivia(
   signal: AbortSignal | undefined,
   execute: BrokeredCommandExecutor,
 ): Promise<string> {
-  const commits = await historyCommits(repository, workspace, undefined, signal, execute);
+  const { commits, truncated, maxCommits } = await historyCommits(
+    repository,
+    workspace,
+    undefined,
+    signal,
+    execute,
+    { includePaths: true },
+  );
   const authors = ranked(histogram(commits.map((commit) => commit.author)));
   const weekdays = ranked(
     histogram(
@@ -926,7 +1019,9 @@ async function formatContributorTrivia(
   const biggest = [...commits].sort(
     (left, right) => right.paths.length - left.paths.length || left.hash.localeCompare(right.hash),
   )[0];
-  const longest = (await git(repository, ["log", "--format=%s"], signal, execute))
+  const longest = (
+    await git(repository, ["log", `--max-count=${maxCommits}`, "--format=%s"], signal, execute)
+  )
     .split("\n")
     .sort((left, right) => right.length - left.length)[0];
   const fileTypes = formatStats(
@@ -937,14 +1032,18 @@ async function formatContributorTrivia(
     .split("\n")
     .slice(1, 3)
     .join(" ");
-  return [
-    `First commit: ${await firstCommit(repository, signal, execute)}`,
-    `Most prolific contributor: ${authors[0]?.[0] ?? "unknown"} (${authors[0]?.[1] ?? 0} commits)`,
-    `Busiest weekday: ${weekdays[0]?.[0] ?? "unknown"} (${weekdays[0]?.[1] ?? 0} commits)`,
-    `Biggest commit: ${biggest ? `${biggest.hash.slice(0, 8)} (${biggest.paths.length} file touches)` : "unknown"}`,
-    `Longest commit subject: ${longest || "(none)"}`,
-    `Most common file type: ${fileTypes || "unknown"}`,
-  ].join("\n");
+  return withTruncationNote(
+    [
+      `First commit: ${await firstCommit(repository, signal, execute)}`,
+      `Most prolific contributor: ${authors[0]?.[0] ?? "unknown"} (${authors[0]?.[1] ?? 0} commits)`,
+      `Busiest weekday: ${weekdays[0]?.[0] ?? "unknown"} (${weekdays[0]?.[1] ?? 0} commits)`,
+      `Biggest commit: ${biggest ? `${biggest.hash.slice(0, 8)} (${biggest.paths.length} file touches)` : "unknown"}`,
+      `Longest commit subject: ${longest || "(none)"}`,
+      `Most common file type: ${fileTypes || "unknown"}`,
+    ].join("\n"),
+    truncated,
+    maxCommits,
+  );
 }
 
 export async function runGitInspection(
@@ -1095,28 +1194,30 @@ export async function runGitInspection(
       );
     }
     case "contributors": {
-      const commits = await historyCommits(repository, workspace, undefined, signal, execute);
-      const labels = await contributorLabels(repository, commits, identityResolver);
-      const authors = ranked(histogram(commits.map((commit) => commit.email)));
+      const authors = await shortlogContributors(repository, signal, execute);
+      const labels = await contributorLabels(repository, authors, identityResolver);
       return present(
         authors
           .slice(0, limit)
-          .map(([email, count]) => `${count.toString().padStart(6)}\t${labels.get(email) ?? email}`)
+          .map(
+            ({ email, commits }) =>
+              `${commits.toString().padStart(6)}\t${labels.get(email) ?? email}`,
+          )
           .join("\n"),
       );
     }
     case "identities": {
-      const commits = await historyCommits(repository, workspace, undefined, signal, execute);
-      const authors = new Map<string, string>();
-      for (const commit of commits) authors.set(commit.email, commit.author);
+      const authors = (await shortlogContributors(repository, signal, execute)).sort(
+        (left, right) => left.email.localeCompare(right.email),
+      );
       const rows = await Promise.all(
-        [...authors.entries()].sort().map(async ([email, name]) => {
+        authors.map(async ({ email, author }) => {
           const identity = identityResolver
             ? await identityResolver.resolve(repository, email)
             : undefined;
           return identity
-            ? `${name} <${email}> → ${identity.slackName ?? identity.slackUserId} (${identity.slackUserId}, ${identity.source})`
-            : `${name} <${email}> → unresolved`;
+            ? `${author} <${email}> → ${identity.slackName ?? identity.slackUserId} (${identity.slackUserId}, ${identity.source})`
+            : `${author} <${email}> → unresolved`;
         }),
       );
       return present(rows.join("\n") || "No commit authors found.");
@@ -1125,7 +1226,14 @@ export async function runGitInspection(
       const days = boundedInteger(input.days, 30, 1, 365, "days");
       const output = await git(
         repository,
-        ["log", `--since=${days}.days`, "--format=", "--name-only", "--no-renames"],
+        [
+          "log",
+          `--max-count=${MAX_HISTORY_COMMITS_WITH_PATHS}`,
+          `--since=${days}.days`,
+          "--format=",
+          "--name-only",
+          "--no-renames",
+        ],
         signal,
         execute,
       );
@@ -1214,17 +1322,32 @@ export async function runGitInspection(
     }
     case "activity_calendar": {
       const days = boundedInteger(input.days, 84, 7, 365, "days");
-      const commits = await historyCommits(repository, workspace, days, signal, execute);
+      const { commits, truncated, maxCommits } = await historyCommits(
+        repository,
+        workspace,
+        days,
+        signal,
+        execute,
+        { includePaths: false },
+      );
       const dates = ranked(histogram(commits.map((commit) => dateKey(commit.timestamp))));
       const daily = dates
         .sort((left, right) => String(left[0]).localeCompare(String(right[0])))
         .map(([date, count]) => `${date} ${"#".repeat(Math.min(count, 20))} ${count}`);
       return present(
-        `Activity over ${days} days (${commits.length} commits)\n${activitySparkline(commits.map((commit) => commit.timestamp))}\n\n${daily.join("\n") || "No activity."}`,
+        withTruncationNote(
+          `Activity over ${days} days (${commits.length} commits)\n${activitySparkline(commits.map((commit) => commit.timestamp))}\n\n${daily.join("\n") || "No activity."}`,
+          truncated,
+          maxCommits,
+        ),
       );
     }
     case "code_age": {
-      const ages = await fileAges(repository, workspace, signal, execute);
+      const {
+        files: ages,
+        truncated,
+        maxCommits,
+      } = await fileAges(repository, workspace, signal, execute);
       const now = Date.now() / 1000;
       const buckets = { "<30 days": 0, "30–179 days": 0, "180–364 days": 0, "1+ years": 0 };
       for (const file of ages) {
@@ -1234,10 +1357,14 @@ export async function runGitInspection(
         else if (days < 365) buckets["180–364 days"]++;
         else buckets["1+ years"]++;
       }
-      return [
-        `Tracked files aged: ${ages.length}`,
-        ...Object.entries(buckets).map(([name, count]) => `- ${name}: ${count}`),
-      ].join("\n");
+      return withTruncationNote(
+        [
+          `Tracked files aged: ${ages.length}`,
+          ...Object.entries(buckets).map(([name, count]) => `- ${name}: ${count}`),
+        ].join("\n"),
+        truncated,
+        maxCommits,
+      );
     }
     case "file_ownership": {
       const path = repositoryPath(input.path, repository, workspace);
@@ -1268,7 +1395,14 @@ export async function runGitInspection(
     }
     case "bus_factor": {
       const days = boundedInteger(input.days, 180, 7, 3650, "days");
-      const commits = await historyCommits(repository, workspace, days, signal, execute);
+      const { commits, truncated, maxCommits } = await historyCommits(
+        repository,
+        workspace,
+        days,
+        signal,
+        execute,
+        { includePaths: false },
+      );
       const labels = await contributorLabels(repository, commits, identityResolver);
       const authors = ranked(histogram(commits.map((commit) => commit.email)));
       const total = commits.length || 1;
@@ -1280,15 +1414,19 @@ export async function runGitInspection(
         if (cumulative / total >= 0.5) break;
       }
       return present(
-        `Approximate bus factor over ${days} days: ${busFactor}\nContributors needed for 50% of commits: ${
-          authors
-            .slice(0, limit)
-            .map(
-              ([email, count]) =>
-                `${labels.get(email) ?? email} (${((count / total) * 100).toFixed(1)}%)`,
-            )
-            .join(", ") || "none"
-        }`,
+        withTruncationNote(
+          `Approximate bus factor over ${days} days: ${busFactor}\nContributors needed for 50% of commits: ${
+            authors
+              .slice(0, limit)
+              .map(
+                ([email, count]) =>
+                  `${labels.get(email) ?? email} (${((count / total) * 100).toFixed(1)}%)`,
+              )
+              .join(", ") || "none"
+          }`,
+          truncated,
+          maxCommits,
+        ),
       );
     }
     case "stale_branches": {
@@ -1319,20 +1457,35 @@ export async function runGitInspection(
     case "largest_files":
       return present(await formatLargestFiles(repository, workspace, limit, signal, execute));
     case "oldest_files": {
-      const rows = (await fileAges(repository, workspace, signal, execute))
+      const {
+        files: ages,
+        truncated,
+        maxCommits,
+      } = await fileAges(repository, workspace, signal, execute);
+      const rows = ages
         .sort(
           (left, right) => left.timestamp - right.timestamp || left.path.localeCompare(right.path),
         )
         .slice(0, limit)
         .map((file, index) => `${index + 1}. ${file.path} — ${dateKey(file.timestamp)}`);
-      return present(`Oldest unchanged tracked files:\n${rows.join("\n") || "(none)"}`);
+      return present(
+        withTruncationNote(
+          `Oldest unchanged tracked files:\n${rows.join("\n") || "(none)"}`,
+          truncated,
+          maxCommits,
+        ),
+      );
     }
     case "change_coupling": {
       const days = boundedInteger(input.days, 180, 7, 3650, "days");
       const pairs = new Map<string, number>();
-      const commits = (await historyCommits(repository, workspace, days, signal, execute)).slice(
-        0,
-        MAX_COUPLING_COMMITS,
+      const { commits, truncated, maxCommits } = await historyCommits(
+        repository,
+        workspace,
+        days,
+        signal,
+        execute,
+        { includePaths: true, maxCommits: MAX_COUPLING_COMMITS },
       );
       for (const commit of commits) {
         const paths = [...new Set(commit.paths)].sort().slice(0, MAX_COUPLING_FILES_PER_COMMIT);
@@ -1349,18 +1502,24 @@ export async function runGitInspection(
           ([pair, count], index) => `${index + 1}. ${pair.replace("\0", " ↔ ")} — ${count} commits`,
         );
       return present(
-        `Files that change together over ${days} days (latest ${commits.length} commits analyzed):\n${rows.join("\n") || "(none)"}`,
+        withTruncationNote(
+          `Files that change together over ${days} days (latest ${commits.length} commits analyzed):\n${rows.join("\n") || "(none)"}`,
+          truncated,
+          maxCommits,
+        ),
       );
     }
     case "commit_streaks": {
       const days = boundedInteger(input.days, 3650, 30, 3650, "days");
-      const dates = [
-        ...new Set(
-          (await historyCommits(repository, workspace, days, signal, execute)).map((commit) =>
-            dateKey(commit.timestamp),
-          ),
-        ),
-      ].sort();
+      const { commits, truncated, maxCommits } = await historyCommits(
+        repository,
+        workspace,
+        days,
+        signal,
+        execute,
+        { includePaths: false },
+      );
+      const dates = [...new Set(commits.map((commit) => dateKey(commit.timestamp)))].sort();
       let longest = 0;
       let current = 0;
       let previous: number | undefined;
@@ -1385,7 +1544,11 @@ export async function runGitInspection(
           }
         }
       }
-      return `Longest daily commit streak: ${longest} day(s)\nCurrent streak: ${active} day(s)\nLatest active day: ${latest ?? "none"}\nActive days measured: ${dates.length}`;
+      return withTruncationNote(
+        `Longest daily commit streak: ${longest} day(s)\nCurrent streak: ${active} day(s)\nLatest active day: ${latest ?? "none"}\nActive days measured: ${dates.length}`,
+        truncated,
+        maxCommits,
+      );
     }
     case "repo_health": {
       const [branch, status, latest] = await Promise.all([
@@ -1466,19 +1629,37 @@ export async function runRepoFun(
     case "ancient_artifacts":
       return `🏺 ${await runGitInspection({ action: "oldest_files", repository: input.repository, limit }, workspace, signal, execute)}`;
     case "hot_zone": {
-      const commits = await historyCommits(repository, workspace, days, signal, execute);
+      const { commits, truncated, maxCommits } = await historyCommits(
+        repository,
+        workspace,
+        days,
+        signal,
+        execute,
+        { includePaths: true },
+      );
       const areas = ranked(histogram(commits.flatMap((commit) => commit.paths.map(topLevelArea))));
       return present(
-        `🔥 Hot zones over ${days} days:\n${
-          areas
-            .slice(0, limit)
-            .map(([area, count], index) => `${index + 1}. ${area} — ${count} touches`)
-            .join("\n") || "No recent activity."
-        }`,
+        withTruncationNote(
+          `🔥 Hot zones over ${days} days:\n${
+            areas
+              .slice(0, limit)
+              .map(([area, count], index) => `${index + 1}. ${area} — ${count} touches`)
+              .join("\n") || "No recent activity."
+          }`,
+          truncated,
+          maxCommits,
+        ),
       );
     }
     case "team_constellation": {
-      const commits = await historyCommits(repository, workspace, days, signal, execute);
+      const { commits, truncated, maxCommits } = await historyCommits(
+        repository,
+        workspace,
+        days,
+        signal,
+        execute,
+        { includePaths: true },
+      );
       const areas = new Map<string, Map<string, number>>();
       for (const commit of commits) {
         for (const area of new Set(commit.paths.map(topLevelArea))) {
@@ -1496,11 +1677,22 @@ export async function runRepoFun(
             `✦ ${area}: ${leaders.map(([author, count]) => `${author} (${count})`).join(", ")}`,
         );
       return present(
-        `✨ Team constellation over ${days} days:\n${rows.join("\n") || "No stars yet."}`,
+        withTruncationNote(
+          `✨ Team constellation over ${days} days:\n${rows.join("\n") || "No stars yet."}`,
+          truncated,
+          maxCommits,
+        ),
       );
     }
     case "commit_weather": {
-      const commits = await historyCommits(repository, workspace, days, signal, execute);
+      const { commits, truncated, maxCommits } = await historyCommits(
+        repository,
+        workspace,
+        days,
+        signal,
+        execute,
+        { includePaths: true },
+      );
       const touches = commits.reduce((sum, commit) => sum + commit.paths.length, 0);
       const perWeek = commits.length / Math.max(days / 7, 1);
       const weather =
@@ -1513,7 +1705,11 @@ export async function runRepoFun(
               : perWeek > 0
                 ? "☀️ calm"
                 : "🌙 dormant";
-      return `Commit weather: ${weather}\n${commits.length} commits and ${touches} file touches over ${days} days (${perWeek.toFixed(1)} commits/week).`;
+      return withTruncationNote(
+        `Commit weather: ${weather}\n${commits.length} commits and ${touches} file touches over ${days} days (${perWeek.toFixed(1)} commits/week).`,
+        truncated,
+        maxCommits,
+      );
     }
     case "fortune": {
       const head = (await git(repository, ["rev-parse", "HEAD"], signal, execute)).trim();
@@ -1521,8 +1717,19 @@ export async function runRepoFun(
       return `🥠 Repository fortune\n${FORTUNES[index]}`;
     }
     case "activity_sparkline": {
-      const commits = await historyCommits(repository, workspace, days, signal, execute);
-      return `📈 Activity sparkline (${days} days)\n${activitySparkline(commits.map((commit) => commit.timestamp))}`;
+      const { commits, truncated, maxCommits } = await historyCommits(
+        repository,
+        workspace,
+        days,
+        signal,
+        execute,
+        { includePaths: false },
+      );
+      return withTruncationNote(
+        `📈 Activity sparkline (${days} days)\n${activitySparkline(commits.map((commit) => commit.timestamp))}`,
+        truncated,
+        maxCommits,
+      );
     }
     case "milestones": {
       const count = Number(
@@ -1548,7 +1755,14 @@ export async function runRepoFun(
     case "trivia":
       return `🧠 Repository trivia\n${await formatContributorTrivia(repository, workspace, signal, execute)}`;
     case "personality": {
-      const commits = await historyCommits(repository, workspace, days, signal, execute);
+      const { commits, truncated, maxCommits } = await historyCommits(
+        repository,
+        workspace,
+        days,
+        signal,
+        execute,
+        { includePaths: false },
+      );
       const files = await trackedFiles(repository, workspace, signal, execute);
       const authors = new Set(commits.map((commit) => commit.author)).size;
       const areas = new Set(files.map(topLevelArea)).size;
@@ -1577,12 +1791,16 @@ export async function runRepoFun(
           : areas > 4
             ? "a tidy little city"
             : "a focused workshop";
-      return `🎭 Repository personality\nA ${mood} ${shape}, ${ageYears.toFixed(1)} years old: ${files.length} tracked files across ${areas} areas, led by ${
-        extensions
-          .slice(0, 3)
-          .map(([extension, count]) => `${extension} (${count})`)
-          .join(", ") || "an eclectic language mix"
-      }, with ${authors} recent contributor${authors === 1 ? "" : "s"}. It prefers focused commits, explicit boundaries, and tests before adventures.`;
+      return withTruncationNote(
+        `🎭 Repository personality\nA ${mood} ${shape}, ${ageYears.toFixed(1)} years old: ${files.length} tracked files across ${areas} areas, led by ${
+          extensions
+            .slice(0, 3)
+            .map(([extension, count]) => `${extension} (${count})`)
+            .join(", ") || "an eclectic language mix"
+        }, with ${authors} recent contributor${authors === 1 ? "" : "s"}. It prefers focused commits, explicit boundaries, and tests before adventures.`,
+        truncated,
+        maxCommits,
+      );
     }
   }
 }
@@ -2016,6 +2234,7 @@ export interface BrokeredToolsOptions {
   execute?: BrokeredCommandExecutor;
   platform?: NodeJS.Platform;
   identityResolver?: GitSlackIdentityResolver;
+  enableRepoFun?: boolean;
 }
 
 /** Service-owned, non-shell tools whose actions map to fixed executables and validated argv. */
@@ -2103,37 +2322,41 @@ export function brokeredTools(
         },
       });
 
-      pi.registerTool({
-        name: "repo_fun",
-        label: "Repo Fun",
-        description:
-          "Generate safe, deterministic repository personality, birthday, ancient-artifact, hot-zone, team-constellation, commit-weather, fortune, activity-sparkline, milestone, and trivia reports from local Git metadata. No network or mutation operations are used.",
-        promptSnippet:
-          "Share repository personality, birthday, weather, fortunes, sparklines, milestones, and team trivia",
-        promptGuidelines: [
-          "Use repo_fun for playful team questions and lightweight repository celebrations; label its personality, weather, fortune, and bus-factor-style conclusions as approximate.",
-        ],
-        parameters: Type.Object({
-          action: actionEnum(REPO_FUN_ACTIONS, "Playful repository insight to generate"),
-          repository: Type.Optional(
-            Type.String({
-              description: "Workspace-relative Git repository root; defaults to the workspace",
-            }),
-          ),
-          days: Type.Optional(
-            Type.Integer({ minimum: 7, maximum: 3650, description: "Analysis lookback window" }),
-          ),
-          limit: Type.Optional(
-            Type.Integer({ minimum: 1, maximum: 50, description: "Maximum ranked results" }),
-          ),
-        }),
-        async execute(_toolCallId, params, signal) {
-          return {
-            content: [{ type: "text", text: await runRepoFun(params, workspace, signal, execute) }],
-            details: { action: params.action },
-          };
-        },
-      });
+      if (options.enableRepoFun) {
+        pi.registerTool({
+          name: "repo_fun",
+          label: "Repo Fun",
+          description:
+            "Generate safe, deterministic repository personality, birthday, ancient-artifact, hot-zone, team-constellation, commit-weather, fortune, activity-sparkline, milestone, and trivia reports from local Git metadata. No network or mutation operations are used.",
+          promptSnippet:
+            "Share repository personality, birthday, weather, fortunes, sparklines, milestones, and team trivia",
+          promptGuidelines: [
+            "Use repo_fun for playful team questions and lightweight repository celebrations; label its personality, weather, fortune, and bus-factor-style conclusions as approximate.",
+          ],
+          parameters: Type.Object({
+            action: actionEnum(REPO_FUN_ACTIONS, "Playful repository insight to generate"),
+            repository: Type.Optional(
+              Type.String({
+                description: "Workspace-relative Git repository root; defaults to the workspace",
+              }),
+            ),
+            days: Type.Optional(
+              Type.Integer({ minimum: 7, maximum: 3650, description: "Analysis lookback window" }),
+            ),
+            limit: Type.Optional(
+              Type.Integer({ minimum: 1, maximum: 50, description: "Maximum ranked results" }),
+            ),
+          }),
+          async execute(_toolCallId, params, signal) {
+            return {
+              content: [
+                { type: "text", text: await runRepoFun(params, workspace, signal, execute) },
+              ],
+              details: { action: params.action },
+            };
+          },
+        });
+      }
 
       pi.registerTool({
         name: "system_info",

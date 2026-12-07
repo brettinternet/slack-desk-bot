@@ -51,7 +51,8 @@ interface LocalControlOptions {
 
 interface ClientState {
   socket: Socket;
-  buffer: Buffer;
+  chunks: Buffer[];
+  bufferedBytes: number;
   pending: number;
   detach?: () => void;
   conversationId?: string;
@@ -113,7 +114,7 @@ export class LocalControlServer {
       socket.destroy();
       return;
     }
-    const client: ClientState = { socket, buffer: Buffer.alloc(0), pending: 0 };
+    const client: ClientState = { socket, chunks: [], bufferedBytes: 0, pending: 0 };
     this.clients.add(client);
     socket.on("data", (chunk) =>
       this.receive(client, typeof chunk === "string" ? Buffer.from(chunk) : chunk),
@@ -123,17 +124,57 @@ export class LocalControlServer {
   }
 
   private receive(client: ClientState, chunk: Buffer): void {
-    client.buffer = Buffer.concat([client.buffer, chunk]);
-    if (client.buffer.length > MAX_LOCAL_FRAME_BYTES && !client.buffer.includes(10)) {
+    if (chunk.length === 0) return;
+
+    const firstNewline = chunk.indexOf(10);
+    if (firstNewline < 0) {
+      if (client.bufferedBytes + chunk.length > MAX_LOCAL_FRAME_BYTES) {
+        client.chunks = [];
+        client.bufferedBytes = 0;
+        this.sendError(client, undefined, "Frame exceeds maximum size");
+        client.socket.destroy();
+        return;
+      }
+      client.chunks.push(chunk);
+      client.bufferedBytes += chunk.length;
+      return;
+    }
+
+    const firstFrameLength = client.bufferedBytes + firstNewline;
+    if (firstFrameLength > MAX_LOCAL_FRAME_BYTES) {
+      client.chunks = [];
+      client.bufferedBytes = 0;
       this.sendError(client, undefined, "Frame exceeds maximum size");
       client.socket.destroy();
       return;
     }
 
-    let newline: number;
-    while ((newline = client.buffer.indexOf(10)) >= 0) {
-      const frame = client.buffer.subarray(0, newline);
-      client.buffer = client.buffer.subarray(newline + 1);
+    const firstFrame =
+      client.chunks.length === 0
+        ? chunk.subarray(0, firstNewline)
+        : firstNewline === 0
+          ? Buffer.concat(client.chunks, client.bufferedBytes)
+          : Buffer.concat([...client.chunks, chunk.subarray(0, firstNewline)], firstFrameLength);
+    client.chunks = [];
+    client.bufferedBytes = 0;
+    if (firstFrame.length > 0) void this.handleFrame(client, firstFrame);
+
+    let offset = firstNewline + 1;
+    while (offset < chunk.length) {
+      const newline = chunk.indexOf(10, offset);
+      if (newline < 0) {
+        const trailing = chunk.subarray(offset);
+        if (trailing.length > MAX_LOCAL_FRAME_BYTES) {
+          this.sendError(client, undefined, "Frame exceeds maximum size");
+          client.socket.destroy();
+          return;
+        }
+        client.chunks.push(trailing);
+        client.bufferedBytes = trailing.length;
+        return;
+      }
+      const frame = chunk.subarray(offset, newline);
+      offset = newline + 1;
       if (frame.length > MAX_LOCAL_FRAME_BYTES) {
         this.sendError(client, undefined, "Frame exceeds maximum size");
         client.socket.destroy();

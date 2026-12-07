@@ -40,6 +40,7 @@ describe("loadConfig", () => {
       agentBackend: "pi",
       agentMode: "read-only",
       agentCommandMode: "off",
+      enableRepoFun: false,
       instructions: undefined,
       codexExecutable: undefined,
       codexHome: undefined,
@@ -112,6 +113,7 @@ describe("loadConfig", () => {
       SLACK_AGENT_HEALTH_HOST: "0.0.0.0",
       SLACK_AGENT_HEALTH_PORT: "4321",
       SLACK_AGENT_SOCKET_PATH: "/tmp/slack-desk-control.sock",
+      SLACK_AGENT_ENABLE_REPO_FUN: "true",
     });
 
     expect(config.allowedUserIds).toEqual(new Set(["U0123", "U0789"]));
@@ -119,6 +121,10 @@ describe("loadConfig", () => {
     expect(config.agentBackend).toBe("pi");
     expect(config.agentMode).toBe("read-write");
     expect(config.agentCommandMode).toBe("brokered");
+    expect(config.enableRepoFun).toBe(true);
+    expect(() => loadConfig({ ...valid, SLACK_AGENT_ENABLE_REPO_FUN: "maybe" })).toThrow(
+      "SLACK_AGENT_ENABLE_REPO_FUN must be true or false",
+    );
     expect(config).toMatchObject({
       sessionDir: "/tmp/slack-agent-sessions",
       maxActiveSessions: 8,

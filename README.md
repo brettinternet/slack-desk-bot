@@ -261,11 +261,11 @@ SLACK_AGENT_COMMAND_MODE=brokered
 
 Fixed read-only tools, with no shell:
 
-| Tool          | Reports                                                                   |
-| ------------- | ------------------------------------------------------------------------- |
-| `git_inspect` | Status, log, diff, blame, contributors, hotspots, bus factor, Slack names |
-| `repo_fun`    | Repo personality, birthday, commit weather, fortunes, trivia              |
-| `system_info` | Battery, uptime, versions, disk, memory, thermal, power, process health   |
+| Tool          | Reports                                                                                                     |
+| ------------- | ----------------------------------------------------------------------------------------------------------- |
+| `git_inspect` | Status, log, diff, blame, contributors, hotspots, bus factor, Slack names                                   |
+| `system_info` | Battery, uptime, versions, disk, memory, thermal, power, process health                                     |
+| `repo_fun`    | Optional (`SLACK_AGENT_ENABLE_REPO_FUN=true`): repo personality, birthday, commit weather, fortunes, trivia |
 
 Git runs as `/usr/bin/git` with fixed args and no hooks, pager, config, remotes, or writes. In nested layouts it resolves repos under `SLACK_AGENT_CWD`. On Linux, `system_info` reports the container, not the host.
 
