@@ -1,11 +1,11 @@
 ---
 id: SDB-61
 title: Unify durable state directory resolution and atomic JSON store helper
-status: todo
+status: in-progress
 priority: high
 labels: [architecture, reliability]
 created: 2026-12-07T17:20:34Z
-updated: 2026-12-07T17:20:34Z
+updated: 2026-12-07T17:22:17Z
 ---
 
 State persistence is currently duplicated across seven modules (`ConversationStore`, `ScheduleService`, `AutomationService`, `AbuseGate`, `EventDeduplicator`, `SlackCatchUpStore`, `ThreadReplyStore`) with inconsistent durability and failure handling:
