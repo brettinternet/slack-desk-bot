@@ -1,11 +1,11 @@
 ---
 id: SDB-66
 title: Bound Slack caches, unify user directory lookups, and optimize dm audit
-status: in-progress
+status: done
 priority: medium
 labels: [performance, reliability]
 created: 2026-12-07T17:22:05Z
-updated: 2026-12-07T18:10:46Z
+updated: 2026-12-07T18:14:07Z
 ---
 
 Slack directory caching and history lookups have unbounded memory growth, cache poisoning, duplicate API calls, and unnecessary full-history scans:
