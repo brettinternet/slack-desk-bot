@@ -30,6 +30,11 @@ import type { ScheduleService } from "./schedules.ts";
 import type { AutomationService } from "./automations.ts";
 import { EventDeduplicator } from "./event-deduplicator.ts";
 import { ingestSlackFiles } from "./slack-files.ts";
+import {
+  SlackUserDirectory,
+  slackDirectoryUserFromApi,
+  type SlackDirectoryUser,
+} from "./slack-user-directory.ts";
 import { type LogWriter, type RequestLogWriter, writeStructuredLog } from "./log.ts";
 import { type HealthState } from "./health.ts";
 import { SlackCatchUpStore } from "./slack-catch-up-store.ts";
@@ -65,6 +70,8 @@ interface SlackAgentOptions {
   abuse?: AbuseGate;
   schedules?: ScheduleService;
   automations?: AutomationService;
+  userDirectory?: SlackUserDirectory;
+  maxOwnedChannelThreads?: number;
   fetch?: typeof fetch;
   log?: RequestLogWriter;
   operatorLog?: LogWriter;
@@ -93,6 +100,8 @@ export class SlackAuthenticationError extends Error {
 const MAX_CONCURRENT_RESPONSES = 8;
 const MAX_CHAT_RETRY_AFTER_SECONDS = 60;
 const MISSING_CONVERSATION_TTL_MS = 60_000;
+const DEFAULT_MAX_OWNED_CHANNEL_THREADS = 1_000;
+const MAX_EXPLICIT_MENTION_PAGES = 10;
 const WORKING_REACTION = "eyes";
 const WORKSPACE_REACTION_PROBABILITY = 0.2;
 const DEFAULT_CATCH_UP_LOOKBACK_MS = 24 * 60 * 60 * 1_000;
@@ -283,10 +292,11 @@ export class SlackAgent {
   private readonly capacityReplies = new EventDeduplicator();
   private readonly missingConversations = new Map<string, number>();
   private readonly ownedChannelThreads = new Set<string>();
+  private readonly maxOwnedChannelThreads: number;
   private readonly threadReplies: ThreadReplyStore;
   private readonly receiver: SocketModeReceiver;
   private workspaceEmojiNames: string[] = [];
-  private readonly userCache = new Map<string, ConversationParticipant>();
+  private readonly userDirectory: SlackUserDirectory;
   private botUserId = "";
   private botId?: string;
   private activeResponses = 0;
@@ -297,6 +307,12 @@ export class SlackAgent {
   private stopping = false;
 
   constructor(private readonly options: SlackAgentOptions) {
+    this.maxOwnedChannelThreads = Math.max(
+      1,
+      Math.floor(options.maxOwnedChannelThreads ?? DEFAULT_MAX_OWNED_CHANNEL_THREADS),
+    );
+    this.userDirectory =
+      options.userDirectory ?? new SlackUserDirectory({ botToken: options.botToken });
     this.denials = new EventDeduplicator({
       statePath: options.denialStatePath,
       log: options.operatorLog,
@@ -346,7 +362,7 @@ export class SlackAgent {
       )
         return;
       const id = conversationId(event.channel, threadTs);
-      this.ownedChannelThreads.add(id);
+      this.rememberOwnedChannelThread(id);
       this.threadReplies.setOwner(id, event.user);
       this.threadReplies.clear(id);
       await this.respondWithinLimit(client, {
@@ -676,7 +692,7 @@ export class SlackAgent {
         continue;
       }
       if (candidate.threadTs && !candidate.directMessage) {
-        this.ownedChannelThreads.add(conversationId(candidate.channel, candidate.threadTs));
+        this.rememberOwnedChannelThread(conversationId(candidate.channel, candidate.threadTs));
       }
       if (candidate.threadTs && candidate.explicitRejoin) {
         this.threadReplies.setOwner(
@@ -816,18 +832,31 @@ export class SlackAgent {
     }
     if (signal?.aborted) throw signal.reason;
 
-    let user;
-    try {
-      user = (await this.slackOperation(this.app.client.users.info({ user: recipientId }))).user;
-    } catch (error) {
-      if (slackApiError(error) === "user_not_found") throw new Error("Slack user not found");
-      throw error;
-    }
-    if (!user || user.deleted) throw new Error("Slack user not found");
-    if (user.is_bot || recipientId === "USLACKBOT" || recipientId === this.botUserId) {
+    if (recipientId === "USLACKBOT" || recipientId === this.botUserId) {
       throw new Error("Direct messages can only be sent to people");
     }
-    const recipient = await this.resolveUser(recipientId);
+    let directoryUser = this.userDirectory.getCachedUser(recipientId);
+    if (!directoryUser) {
+      let user;
+      try {
+        user = (await this.slackOperation(this.app.client.users.info({ user: recipientId }))).user;
+      } catch (error) {
+        if (slackApiError(error) === "user_not_found") throw new Error("Slack user not found");
+        throw error;
+      }
+      if (!user || user.deleted) throw new Error("Slack user not found");
+      if (user.is_bot || user.is_app_user) {
+        throw new Error("Direct messages can only be sent to people");
+      }
+      directoryUser = slackDirectoryUserFromApi(user, recipientId);
+      if (directoryUser) this.userDirectory.cacheUser(directoryUser);
+    } else {
+      if (directoryUser.deleted) throw new Error("Slack user not found");
+      if (directoryUser.isBot || directoryUser.isAppUser) {
+        throw new Error("Direct messages can only be sent to people");
+      }
+    }
+    const recipient = this.participantFromUser(recipientId, directoryUser);
 
     // Operator text is trusted to mention anyone; agent text may mention only
     // the recipient and requester, so injected content cannot ping others.
@@ -1104,24 +1133,27 @@ export class SlackAgent {
     return messages;
   }
 
-  private async resolveUser(id: string): Promise<ConversationParticipant> {
-    const cached = this.userCache.get(id);
-    if (cached) return cached;
-    const response = await this.bestEffortSlackOperation(this.app.client.users.info({ user: id }));
-    const user = response?.user;
-    const profile = user?.profile;
-    const handle = user?.name || undefined;
+  private participantFromUser(id: string, user?: SlackDirectoryUser): ConversationParticipant {
+    const handle = user?.handle || undefined;
     const name = boundedLocalText(
-      profile?.display_name || profile?.real_name || user?.real_name || handle || id,
+      user?.displayName || user?.realName || user?.name || handle || id,
       120,
     );
-    const participant = {
+    return {
       id,
       name,
       ...(handle ? { handle: boundedLocalText(handle, 80) } : {}),
     };
-    this.userCache.set(id, participant);
-    return participant;
+  }
+
+  private async resolveUser(id: string): Promise<ConversationParticipant> {
+    const user = await this.userDirectory.getUser(id, async (userId) => {
+      const response = await this.bestEffortSlackOperation(
+        this.app.client.users.info({ user: userId }),
+      );
+      return response?.user ? slackDirectoryUserFromApi(response.user, userId) : undefined;
+    });
+    return this.participantFromUser(id, user);
   }
 
   private historyEntry(
@@ -1208,8 +1240,21 @@ export class SlackAgent {
     }
   }
 
+  private rememberOwnedChannelThread(id: string): void {
+    this.ownedChannelThreads.delete(id);
+    this.ownedChannelThreads.add(id);
+    while (this.ownedChannelThreads.size > this.maxOwnedChannelThreads) {
+      const oldest = this.ownedChannelThreads.values().next().value;
+      if (oldest === undefined) break;
+      this.ownedChannelThreads.delete(oldest);
+    }
+  }
+
   private async ownsChannelThread(id: string): Promise<boolean> {
-    if (this.ownedChannelThreads.has(id)) return true;
+    if (this.ownedChannelThreads.has(id)) {
+      this.rememberOwnedChannelThread(id);
+      return true;
+    }
 
     const now = Date.now();
     for (const [conversationId, expiresAt] of this.missingConversations) {
@@ -1222,7 +1267,7 @@ export class SlackAgent {
       return false;
     }
 
-    this.ownedChannelThreads.add(id);
+    this.rememberOwnedChannelThread(id);
     return true;
   }
 
@@ -1942,7 +1987,9 @@ export class SlackAgent {
     if (requestedMentions.size === 0) return found;
 
     let cursor: string | undefined;
+    let pages = 0;
     do {
+      pages++;
       const response = await this.bestEffortSlackOperation(
         this.app.client.conversations.replies({
           channel,
@@ -1961,7 +2008,7 @@ export class SlackAgent {
         }
       }
       cursor = response.response_metadata?.next_cursor || undefined;
-    } while (cursor && found.size < requestedMentions.size);
+    } while (cursor && found.size < requestedMentions.size && pages < MAX_EXPLICIT_MENTION_PAGES);
 
     return found;
   }

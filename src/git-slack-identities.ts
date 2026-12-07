@@ -1,11 +1,17 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { WebClient } from "@slack/web-api";
 import { type BrokeredCommandExecutor, runHardenedGit } from "./brokered-commands.ts";
+import {
+  loadSlackUsers,
+  SlackUserDirectory,
+  type SlackDirectoryUser,
+  type SlackUserLoader,
+} from "./slack-user-directory.ts";
+
+export { loadSlackUsers, type SlackDirectoryUser, type SlackUserLoader };
 
 const MAX_IDENTITY_FILE_BYTES = 256 * 1024;
-const SLACK_DIRECTORY_CACHE_MS = 300_000;
 const SLACK_USER_ID = /^[UW][A-Z0-9]+$/;
 export const PROJECT_IDENTITY_PATH = ".slack-desk-bot/identities.yaml";
 
@@ -20,17 +26,6 @@ interface IdentityFile {
   version: 1;
   users: Record<string, { git_emails: string[] }>;
 }
-
-export interface SlackDirectoryUser {
-  id: string;
-  email?: string;
-  name?: string;
-  handle?: string;
-  realName?: string;
-  displayName?: string;
-}
-
-export type SlackUserLoader = () => Promise<readonly SlackDirectoryUser[]>;
 
 function normalizeEmail(value: string): string {
   return value.trim().toLowerCase();
@@ -112,37 +107,17 @@ export function linkIdentity(path: string, slackUserId: string, gitEmail: string
   writeFileSync(path, Bun.YAML.stringify(config), { encoding: "utf8", mode: 0o600 });
 }
 
-export async function loadSlackUsers(botToken: string): Promise<SlackDirectoryUser[]> {
-  const client = new WebClient(botToken);
-  const users: SlackDirectoryUser[] = [];
-  let cursor: string | undefined;
-  do {
-    const response = await client.users.list({ limit: 200, ...(cursor ? { cursor } : {}) });
-    for (const member of response.members ?? []) {
-      if (!member.id || member.deleted || member.is_bot || member.is_app_user) continue;
-      users.push({
-        id: member.id,
-        email: member.profile?.email,
-        name: member.profile?.display_name || member.real_name || member.name,
-        handle: member.name,
-        realName: member.real_name,
-        displayName: member.profile?.display_name,
-      });
-    }
-    cursor = response.response_metadata?.next_cursor?.trim() || undefined;
-  } while (cursor);
-  return users;
-}
-
 export class GitSlackIdentityResolver {
-  private slackUsers?: Promise<readonly SlackDirectoryUser[]>;
-  private loadedAt?: number;
+  private readonly directory: SlackUserDirectory;
 
   constructor(
-    private readonly loadUsers: SlackUserLoader,
+    source: SlackUserDirectory | SlackUserLoader,
     private readonly globalPath = defaultGlobalIdentityPath(),
-    private readonly now: () => number = Date.now,
-  ) {}
+    now: () => number = Date.now,
+  ) {
+    this.directory =
+      typeof source === "function" ? new SlackUserDirectory({ loadUsers: source, now }) : source;
+  }
 
   async resolve(repository: string, gitEmail: string): Promise<GitSlackIdentity | undefined> {
     const email = normalizeEmail(gitEmail);
@@ -153,7 +128,9 @@ export class GitSlackIdentityResolver {
       // A malformed local file must not let repository contents disable Git inspection.
     }
     if (explicitId) {
-      const user = (await this.users().catch(() => [])).find(({ id }) => id === explicitId);
+      const user = (await this.directory.listUsers().catch(() => [])).find(
+        ({ id }) => id === explicitId,
+      );
       return {
         slackUserId: explicitId,
         gitEmail: email,
@@ -162,7 +139,7 @@ export class GitSlackIdentityResolver {
       };
     }
 
-    const matches = (await this.users().catch(() => [])).filter(
+    const matches = (await this.directory.listUsers().catch(() => [])).filter(
       (user) => user.email && normalizeEmail(user.email) === email,
     );
     if (matches.length !== 1) return undefined;
@@ -172,25 +149,6 @@ export class GitSlackIdentityResolver {
       source: "email",
       slackName: matches[0]!.name,
     };
-  }
-
-  private users(): Promise<readonly SlackDirectoryUser[]> {
-    if (
-      this.slackUsers &&
-      (this.loadedAt === undefined || this.now() - this.loadedAt < SLACK_DIRECTORY_CACHE_MS)
-    ) {
-      return this.slackUsers;
-    }
-    this.loadedAt = undefined;
-    return (this.slackUsers = this.loadUsers()
-      .then((users) => {
-        this.loadedAt = this.now();
-        return users;
-      })
-      .catch((error: unknown) => {
-        this.slackUsers = undefined;
-        throw error;
-      }));
   }
 }
 

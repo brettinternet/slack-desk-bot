@@ -2,7 +2,8 @@ import type { AgentBackend } from "./agent.ts";
 import { ClaudeBackend, defaultClaudeHome } from "./claude-backend.ts";
 import { CodexBackend, defaultCodexHome } from "./codex-backend.ts";
 import type { AgentBackendKind, Config } from "./config.ts";
-import { GitSlackIdentityResolver, loadSlackUsers } from "./git-slack-identities.ts";
+import { GitSlackIdentityResolver } from "./git-slack-identities.ts";
+import { SlackUserDirectory } from "./slack-user-directory.ts";
 import { defaultSessionDirectory, PiBackend } from "./pi-backend.ts";
 import { McpContextProvider } from "./mcp-context.ts";
 import { githubCliClient } from "./github-client.ts";
@@ -19,6 +20,7 @@ export interface BackendReadinessChecks {
 
 export interface BackendCreateOptions {
   mcpProvider?: McpContextProvider;
+  userDirectory?: SlackUserDirectory;
 }
 
 interface BackendDefinition {
@@ -45,8 +47,8 @@ export const BACKENDS: Record<AgentBackendKind, BackendDefinition> = {
         maxActiveSessions: config.maxActiveSessions,
         sessionIdleMs: config.sessionIdleMs,
         brokeredToolsOptions: {
-          identityResolver: new GitSlackIdentityResolver(() =>
-            loadSlackUsers(config.slackBotToken),
+          identityResolver: new GitSlackIdentityResolver(
+            options?.userDirectory ?? new SlackUserDirectory({ botToken: config.slackBotToken }),
           ),
           enableRepoFun: config.enableRepoFun,
         },

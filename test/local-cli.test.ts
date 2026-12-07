@@ -402,6 +402,101 @@ describe("DM audit CLI", () => {
     expect(filtered).toHaveLength(60);
     expect(filtered.every((line) => JSON.parse(line).recipientId === "U0BOB")).toBe(true);
   });
+
+  test("stops paginating DM channels and threads once older than the 100th newest message", async () => {
+    const requests: Array<{ type: string; fields: Record<string, unknown> }> = [];
+    const makeMessages = (channel: string, recipientId: string, from: number, count: number) =>
+      Array.from({ length: count }, (_, index) => {
+        const ts = `${from - index}.000001`;
+        return {
+          channel,
+          recipientId,
+          ts,
+          text: `${channel} msg ${from - index}`,
+          permalink: `link-${channel}-${from - index}`,
+        };
+      });
+    const client = {
+      request: async (type: string, fields: Record<string, unknown>) => {
+        requests.push({ type, fields });
+        if (type === "dm-audit-conversations") {
+          return {
+            conversations: [
+              { channel: "D1", recipientId: "U0ALICE" },
+              { channel: "D2", recipientId: "U0BOB" },
+            ],
+          };
+        }
+        if (fields.channel === "D1") {
+          if (fields.latest === "101.000001") {
+            throw new Error("Should not paginate D1 past the 100th newest watermark");
+          }
+          // Page 1: 100 messages from 200 down to 101; nextLatest=101 equals the 100th newest watermark.
+          return {
+            messages: makeMessages("D1", "U0ALICE", 200, 100),
+            threads: [],
+            nextLatest: "101.000001",
+          };
+        }
+        if (fields.channel === "D2" && fields.threadTs === "210.000001") {
+          return {
+            messages: [
+              {
+                channel: "D2",
+                recipientId: "U0BOB",
+                ts: "260.000001",
+                text: "recent thread reply",
+                permalink: "link-thread",
+              },
+            ],
+            threads: [],
+          };
+        }
+        if (fields.channel === "D2") {
+          if (fields.latest === "201.000001") {
+            // Page 2: 40 messages from 200 down to 161; nextLatest=161 is <= new watermark (162).
+            return {
+              messages: makeMessages("D2", "U0BOB", 200, 40),
+              threads: [],
+              nextLatest: "161.000001",
+            };
+          }
+          if (fields.latest === "161.000001") {
+            throw new Error("Should not paginate D2 past the updated 100th newest watermark");
+          }
+          // Page 1: 50 messages from 250 down to 201, with one thread.
+          return {
+            messages: makeMessages("D2", "U0BOB", 250, 50),
+            threads: ["210.000001"],
+            nextLatest: "201.000001",
+          };
+        }
+        throw new Error(`Unexpected request: ${JSON.stringify(fields)}`);
+      },
+    } as unknown as LocalClient;
+
+    const lines: string[] = [];
+    const parsed = parseArguments(["dm", "audit", "--json"]);
+    if (parsed.command !== "dm-audit") throw new Error("expected dm-audit");
+    await auditDms(client, parsed, (line) => lines.push(line));
+
+    const messages = lines.map((line) => JSON.parse(line));
+    expect(messages).toHaveLength(100);
+    expect(messages[0]).toMatchObject({ ts: "260.000001", text: "recent thread reply" });
+
+    // D1 only fetched page 1 (never requested latest=101.000001).
+    const d1Requests = requests.filter((r) => r.fields.channel === "D1");
+    expect(d1Requests).toHaveLength(1);
+
+    // D2 page 1 passed D1's watermark (101.000001) as oldest; its thread query passed the updated watermark (151.000001).
+    const d2HistoryRequests = requests.filter(
+      (r) => r.fields.channel === "D2" && !r.fields.threadTs,
+    );
+    expect(d2HistoryRequests).toHaveLength(2);
+    expect(d2HistoryRequests[0]?.fields.oldest).toBe("101.000001");
+    const d2ThreadRequest = requests.find((r) => r.fields.threadTs === "210.000001");
+    expect(d2ThreadRequest?.fields.oldest).toBe("151.000001");
+  });
 });
 
 describe("schedule CLI parsing", () => {

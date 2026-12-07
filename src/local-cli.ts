@@ -531,6 +531,8 @@ function printAutomations(automations: Automation[]): void {
   }
 }
 
+const MAX_RECENT_DM_AUDIT_MESSAGES = 100;
+
 export async function auditDms(
   client: LocalClient,
   options: DmAuditOptions,
@@ -539,7 +541,12 @@ export async function auditDms(
   let cursor: string | undefined;
   let count = 0;
   const recent: DmAuditMessage[] = [];
+  let recentWatermark: string | undefined;
   const until = String(Date.now() / 1_000);
+  const effectiveOldest = (): string =>
+    recentWatermark !== undefined && Number(recentWatermark) > Number(options.oldest)
+      ? recentWatermark
+      : options.oldest;
   do {
     const page = (await client.request("dm-audit-conversations", {
       cursor,
@@ -550,10 +557,14 @@ export async function auditDms(
       let heading = false;
       const emitMessage = (message: DmAuditMessage): void => {
         if (options.recentOnly) {
+          if (recentWatermark !== undefined && Number(message.ts) <= Number(recentWatermark)) {
+            return;
+          }
           recent.push(message);
-          if (recent.length > 100) {
+          if (recent.length >= MAX_RECENT_DM_AUDIT_MESSAGES) {
             recent.sort((a, b) => Number(b.ts) - Number(a.ts));
-            recent.pop();
+            if (recent.length > MAX_RECENT_DM_AUDIT_MESSAGES) recent.pop();
+            recentWatermark = recent[MAX_RECENT_DM_AUDIT_MESSAGES - 1]?.ts;
           }
           return;
         }
@@ -574,14 +585,15 @@ export async function auditDms(
         const history = (await client.request("dm-audit-messages", {
           channel: conversation.channel,
           userId: conversation.recipientId,
-          oldest: options.oldest,
+          oldest: effectiveOldest(),
           latest,
         })) as DmAuditMessagesPage;
         if (!Array.isArray(history.threads))
           throw new Error("DM audit requires a newer running SlackDeskBot; restart the service");
         for (const message of history.messages) emitMessage(message);
         for (const threadTs of history.threads) {
-          let threadOldest = options.oldest;
+          let threadOldest = effectiveOldest();
+          if (Number(threadOldest) >= Number(until)) continue;
           let threadCursor: string | undefined;
           do {
             const replies = (await client.request("dm-audit-messages", {
@@ -593,13 +605,30 @@ export async function auditDms(
               cursor: threadCursor,
             })) as DmAuditMessagesPage;
             for (const message of replies.messages) emitMessage(message);
-            if (replies.nextOldest) threadOldest = replies.nextOldest;
+            const floor = effectiveOldest();
+            if (replies.nextOldest) {
+              threadOldest =
+                Number(floor) > Number(replies.nextOldest) ? floor : replies.nextOldest;
+            } else if (Number(floor) > Number(threadOldest)) {
+              threadOldest = floor;
+            }
             threadCursor = replies.nextCursor;
             if (!threadCursor && !replies.nextOldest) break;
+            if (
+              replies.nextLatest &&
+              recentWatermark !== undefined &&
+              Number(replies.nextLatest) <= Number(recentWatermark)
+            ) {
+              break;
+            }
+            if (!threadCursor && Number(threadOldest) >= Number(until)) break;
           } while (true);
         }
         latest = history.nextLatest;
-      } while (latest);
+      } while (
+        latest &&
+        (recentWatermark === undefined || Number(latest) > Number(recentWatermark))
+      );
     }
     cursor = page.nextCursor;
   } while (cursor);

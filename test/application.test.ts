@@ -347,10 +347,18 @@ describe("application startup", () => {
       { id: "U0BOB", name: "Bob", handle: "bob", email: "bob@work.test" },
     ]);
     let lookup: ((query: string) => Promise<unknown>) | undefined;
+    let backendDirectory: unknown;
+    let slackDirectory: unknown;
     const application = await startApplication(config(), {
       piReady: async () => "Pi ready",
-      createBackend: () => backend(),
-      createSlackAgent: () => ({ start: async () => {}, stop: async () => {} }),
+      createBackend: (_config, _mcpProvider, options) => {
+        backendDirectory = options?.userDirectory;
+        return backend();
+      },
+      createSlackAgent: ({ userDirectory }) => {
+        slackDirectory = userDirectory;
+        return { start: async () => {}, stop: async () => {} };
+      },
       createLocalControl: ({ findPeople }) => {
         lookup = findPeople;
         return { start: async () => {}, stop: async () => {} };
@@ -359,10 +367,15 @@ describe("application startup", () => {
     });
     try {
       expect(lookup).toBeDefined();
+      expect(backendDirectory).toBeDefined();
+      expect(slackDirectory).toBe(backendDirectory);
       const [email, name] = await Promise.all([lookup!("bob@work.test"), lookup!("Bob")]);
       expect(email).toEqual([{ userId: "U0BOB", name: "Bob", handle: "bob", match: "email" }]);
       expect(name).toEqual([{ userId: "U0BOB", name: "Bob", handle: "bob", match: "handle" }]);
       expect(loadUsers).toHaveBeenCalledTimes(1);
+      expect(
+        (slackDirectory as { getCachedUser(id: string): unknown }).getCachedUser("U0BOB"),
+      ).toMatchObject({ id: "U0BOB", name: "Bob" });
     } finally {
       await application.stop();
     }

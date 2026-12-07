@@ -2040,6 +2040,15 @@ describe("SlackAgent transport", () => {
     await expect(agent.sendDirectMessage({ userId: "U0BOT", text: "hi" })).rejects.toThrow(
       "only be sent to people",
     );
+    app.client.users.info.mockImplementationOnce(
+      async ({ user }) =>
+        ({
+          user: { id: user, is_app_user: true },
+        }) as never,
+    );
+    await expect(agent.sendDirectMessage({ userId: "U0APP", text: "hi" })).rejects.toThrow(
+      "only be sent to people",
+    );
     app.client.users.info.mockImplementationOnce(async () => {
       throw Object.assign(new Error("An API error occurred"), {
         data: { error: "user_not_found" },
@@ -2066,13 +2075,131 @@ describe("SlackAgent transport", () => {
     });
 
     await agent.sendDirectMessage({ userId: "U0BOB", text: "Standup moved, cc <@U0EVE>" });
+    await agent.sendDirectMessage({ userId: "U0BOB", text: "Second note" });
 
+    expect(app.client.users.info).toHaveBeenCalledTimes(1);
     expect(app.client.chat.postMessage).toHaveBeenCalledWith({
       channel: "U0BOB",
       text: "Standup moved, cc <@U0EVE>",
       unfurl_links: false,
       unfurl_media: false,
     });
+  });
+
+  test("does not poison user cache when a transient users.info call fails", async () => {
+    const agent = new SlackAgent({
+      botToken: "xoxb-test",
+      appToken: "xapp-test",
+      allowedUserIds: new Set(["U_ALLOWED"]),
+      agent: backend(mock(async () => "unused")),
+    });
+    app.client.conversations.info.mockImplementation(async () => ({
+      channel: { id: "C1", name: "engineering" },
+    }));
+    app.client.conversations.replies.mockImplementation(async () => ({
+      messages: [{ ts: "1700000000.000100", user: "U_TRANSIENT", text: "Hello" }],
+    }));
+    app.client.users.info
+      .mockImplementationOnce(async () => {
+        throw new Error("temporary network failure");
+      })
+      .mockImplementationOnce(async () => ({
+        user: {
+          id: "U_TRANSIENT",
+          name: "alice",
+          real_name: "Alice Smith",
+          profile: { display_name: "Alice", real_name: "Alice Smith" },
+        },
+      }));
+
+    const first = await agent.inspectConversation("C1:1700000000.000100", 1);
+    expect(first.participants).toEqual([{ id: "U_TRANSIENT", name: "U_TRANSIENT" }]);
+
+    const second = await agent.inspectConversation("C1:1700000000.000100", 1);
+    expect(second.participants).toEqual([{ id: "U_TRANSIENT", name: "Alice", handle: "alice" }]);
+    expect(app.client.users.info).toHaveBeenCalledTimes(2);
+  });
+
+  test("bounds ownedChannelThreads with LRU eviction", async () => {
+    const run = mock(async () => "response");
+    const hasConversation = mock(async () => false);
+    new SlackAgent({
+      botToken: "xoxb-test",
+      appToken: "xapp-test",
+      allowedUserIds: new Set(["U_ALLOWED"]),
+      agent: { ...backend(run), hasConversation },
+      maxOwnedChannelThreads: 2,
+    });
+    const slack = client();
+    const mention = app.handlers.get("app_mention")!;
+    const message = app.handlers.get("message")!;
+
+    for (const ts of ["1", "2", "3"]) {
+      await mention({
+        body: { event_id: `E_M_${ts}` },
+        event: { user: "U_ALLOWED", text: `<@U_BOT> start ${ts}`, channel: "C1", ts },
+        client: slack,
+      });
+    }
+    expect(run).toHaveBeenCalledTimes(3);
+
+    // Thread 1 was evicted when thread 3 was added; follow-up consults hasConversation and is ignored.
+    await message({
+      body: { event_id: "E_OLD_THREAD_1" },
+      event: {
+        channel_type: "channel",
+        user: "U_ALLOWED",
+        text: "laptop: follow up on 1",
+        channel: "C1",
+        ts: "1.1",
+        thread_ts: "1",
+      },
+      client: slack,
+    });
+    expect(hasConversation).toHaveBeenCalledWith("C1:1");
+    expect(run).toHaveBeenCalledTimes(3);
+
+    // Thread 2 is still cached as owned and does not consult hasConversation.
+    await message({
+      body: { event_id: "E_KEPT_THREAD_2" },
+      event: {
+        channel_type: "channel",
+        user: "U_ALLOWED",
+        text: "laptop: follow up on 2",
+        channel: "C1",
+        ts: "2.1",
+        thread_ts: "2",
+      },
+      client: slack,
+    });
+    expect(hasConversation).toHaveBeenCalledTimes(1);
+    expect(run).toHaveBeenCalledTimes(4);
+  });
+
+  test("caps explicitThreadUserMentions pagination at 10 pages", async () => {
+    const run = mock(async () => "Check with <@U0STRANGER>");
+    createAgent(run);
+    const slack = client();
+    const mention = app.handlers.get("app_mention")!;
+    let page = 0;
+    app.client.conversations.replies.mockImplementation(async () => {
+      page++;
+      return {
+        messages: [{ ts: `${page}.0`, user: "U_ALLOWED", text: `message ${page}` }],
+        response_metadata: { next_cursor: `cursor-${page}` },
+      };
+    });
+
+    await mention({
+      body: { event_id: "E_MENTION_CAP" },
+      event: { user: "U_ALLOWED", text: "<@U_BOT> who owns this?", channel: "C1", ts: "100" },
+      client: slack,
+    });
+
+    expect(app.client.conversations.replies).toHaveBeenCalledTimes(10);
+    expect(slack.chat.postMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ text: "Check with &lt;@U0STRANGER&gt;" }),
+    );
   });
 
   test("accepts mention-free replies only in allowlisted mention-owned channel threads", async () => {

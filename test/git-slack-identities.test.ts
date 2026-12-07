@@ -11,6 +11,7 @@ import {
   loadExplicitIdentities,
   projectIdentityPath,
 } from "../src/git-slack-identities.ts";
+import { SlackUserDirectory } from "../src/slack-user-directory.ts";
 import { runIdentityCommand } from "../src/identity-cli.ts";
 
 const temporaryDirectories: string[] = [];
@@ -197,5 +198,45 @@ describe("Git-to-Slack identities", () => {
     expect(cliCalls[0]?.arguments).toContain("core.hooksPath=/dev/null");
     expect(cliCalls[0]?.arguments).toContain(`safe.directory=${canonicalRepo}`);
     expect(cliCalls[0]?.arguments).not.toContain("safe.directory=*");
+  });
+
+  test("SlackUserDirectory bounds cached users with LRU and TTL eviction", async () => {
+    let now = 1_000;
+    let listLoads = 0;
+    const directory = new SlackUserDirectory({
+      loadUsers: async () => {
+        listLoads++;
+        return [
+          { id: "U1", name: "One", email: "one@example.com" },
+          { id: "U2", name: "Two", email: "two@example.com" },
+          { id: "U3", name: "Three", email: "three@example.com" },
+        ];
+      },
+      maxUsers: 2,
+      ttlMs: 10_000,
+      now: () => now,
+    });
+
+    // Directory list is bounded to maxUsers and populates lookups by ID.
+    expect((await directory.listUsers()).map((user) => user.id)).toEqual(["U1", "U2"]);
+    expect(directory.getCachedUser("U1")?.name).toBe("One");
+    expect(directory.getCachedUser("U3")).toBeUndefined();
+    expect(listLoads).toBe(1);
+
+    // Individual cache evicts least-recently-used entry when exceeding maxUsers.
+    directory.cacheUser({ id: "UA", name: "Alpha" });
+    directory.cacheUser({ id: "UB", name: "Beta" });
+    expect(directory.getCachedUser("UA")?.name).toBe("Alpha"); // Refresh UA recency
+    directory.cacheUser({ id: "UC", name: "Gamma" });
+    expect(directory.getCachedUser("UB")).toBeUndefined();
+    expect(directory.getCachedUser("UA")?.name).toBe("Alpha");
+    expect(directory.getCachedUser("UC")?.name).toBe("Gamma");
+
+    // TTL expiration evicts both individual and directory entries.
+    now = 11_000;
+    expect(directory.getCachedUser("UA")).toBeUndefined();
+    expect(directory.getCachedUser("U1")).toBeUndefined();
+    expect((await directory.listUsers()).map((user) => user.id)).toEqual(["U1", "U2"]);
+    expect(listLoads).toBe(2);
   });
 });

@@ -22,7 +22,11 @@ import {
 import { HealthState, startHealthServer } from "./health.ts";
 import { LocalControlServer } from "./local-control.ts";
 import { LOCAL_OPERATOR_ID } from "./local-protocol.ts";
-import { loadSlackUsers, type SlackDirectoryUser } from "./git-slack-identities.ts";
+import {
+  loadSlackUsers,
+  SlackUserDirectory,
+  type SlackDirectoryUser,
+} from "./slack-user-directory.ts";
 import { findPeople, type PersonMatch } from "./people-lookup.ts";
 import { type LogWriter, writeStructuredLog } from "./log.ts";
 import { SlackAgent } from "./slack.ts";
@@ -68,7 +72,11 @@ interface ApplicationDependencies {
   agentDirectory?: string;
   environment?: NodeJS.ProcessEnv;
   createMcpProvider?: (config: McpConfig) => McpContextProvider;
-  createBackend?: (config: Config, mcpProvider?: McpContextProvider) => RuntimeBackend;
+  createBackend?: (
+    config: Config,
+    mcpProvider?: McpContextProvider,
+    options?: { userDirectory?: SlackUserDirectory },
+  ) => RuntimeBackend;
   createSlackAgent?: (options: {
     config: Config;
     agent: RuntimeBackend;
@@ -76,6 +84,7 @@ interface ApplicationDependencies {
     schedules: ScheduleService;
     automations?: AutomationService;
     abuse: AbuseGate;
+    userDirectory: SlackUserDirectory;
   }) => SlackLifecycle;
   startHealthServer?: (
     port: number,
@@ -103,9 +112,16 @@ export interface RunningApplication {
   stop(onStage?: (stage: ShutdownStage) => void): Promise<void>;
 }
 
-function defaultBackend(config: Config, mcpProvider?: McpContextProvider): RuntimeBackend {
+function defaultBackend(
+  config: Config,
+  mcpProvider?: McpContextProvider,
+  options?: { userDirectory?: SlackUserDirectory },
+): RuntimeBackend {
   return new QueuedAgentBackend(
-    BACKENDS[config.agentBackend].create(config, { mcpProvider }),
+    BACKENDS[config.agentBackend].create(config, {
+      mcpProvider,
+      userDirectory: options?.userDirectory,
+    }),
     config.queueLimits,
   );
 }
@@ -201,7 +217,12 @@ export async function startApplication(
     log,
   });
   const health = new HealthState();
-  const backend = (dependencies.createBackend ?? defaultBackend)(config, mcpProvider);
+  const userDirectory = new SlackUserDirectory({
+    loadUsers: dependencies.loadUsers ?? (() => loadSlackUsers(config.slackBotToken)),
+  });
+  const backend = (dependencies.createBackend ?? defaultBackend)(config, mcpProvider, {
+    userDirectory,
+  });
   const agent = new ConversationCoordinator(backend);
   let slack: SlackLifecycle;
   const schedules = new ScheduleService(
@@ -240,11 +261,12 @@ export async function startApplication(
       : undefined;
   slack = (
     dependencies.createSlackAgent ??
-    (({ config, agent, health, schedules, automations, abuse }) =>
+    (({ config, agent, health, schedules, automations, abuse, userDirectory }) =>
       new SlackAgent({
         schedules,
         automations,
         abuse,
+        userDirectory,
         botToken: config.slackBotToken,
         appToken: config.slackAppToken,
         allowedUserIds: config.allowedUserIds,
@@ -256,21 +278,9 @@ export async function startApplication(
         threadReplyStatePath: statePaths.threadReplyStatePath,
         catchUp: { statePath: statePaths.catchUpStatePath },
       }))
-  )({ config, agent, health, schedules, automations, abuse });
-  let directory:
-    { loadedAt: number; users: Awaited<ReturnType<typeof loadSlackUsers>> } | undefined;
-  let pendingDirectory: ReturnType<typeof loadSlackUsers> | undefined;
-  const lookup = async (query: string): Promise<PersonMatch[]> => {
-    if (!directory || Date.now() - directory.loadedAt > 300_000) {
-      const users = await (pendingDirectory ??= (
-        dependencies.loadUsers ?? (() => loadSlackUsers(config.slackBotToken))
-      )().finally(() => {
-        pendingDirectory = undefined;
-      }));
-      directory = { loadedAt: Date.now(), users };
-    }
-    return findPeople(query, directory.users, config.workspace);
-  };
+  )({ config, agent, health, schedules, automations, abuse, userDirectory });
+  const lookup = async (query: string): Promise<PersonMatch[]> =>
+    findPeople(query, await userDirectory.listUsers(), config.workspace);
   const local = (dependencies.createLocalControl ?? ((options) => new LocalControlServer(options)))(
     {
       socketPath: config.socketPath,
