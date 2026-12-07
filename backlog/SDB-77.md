@@ -6,7 +6,7 @@ priority: low
 labels: [architecture]
 blocked_by: [SDB-56, SDB-69, SDB-72]
 created: 2026-12-07T17:23:00Z
-updated: 2026-12-07T18:05:45Z
+updated: 2026-12-07T18:16:08Z
 ---
 
 Two sources of maintenance drift have accumulated across the codebase:
@@ -25,7 +25,11 @@ Scope:
 
 ## Acceptance criteria
 
-- [ ] Shared sandboxed CLI backend lifecycle and doctor readiness helpers eliminate duplicated boilerplate across codex-backend.ts, claude-backend.ts, and doctor.ts.
-- [ ] Local protocol request/response validation and external config parsing use a consistent schema validator instead of ad-hoc hand-rolled typeof chains, with redundant schema dependency removed from package.json if not required by peer dependencies.
-- [ ] No behavior changes to Codex/Claude execution, error types, or local control protocol compatibility.
-- [ ] task check and task test pass.
+- [x] Shared sandboxed CLI backend lifecycle and doctor readiness helpers eliminate duplicated boilerplate across codex-backend.ts, claude-backend.ts, and doctor.ts.
+      Evidence: Extracted SandboxedCliBackend base class and helpers in src/cli-backend.ts (used by src/codex-backend.ts and src/claude-backend.ts) and shared checkCliReadiness helper in src/doctor.ts (commit e8c5b19).
+- [x] Local protocol request/response validation and external config parsing use a consistent schema validator instead of ad-hoc hand-rolled typeof chains, with redundant schema dependency removed from package.json if not required by peer dependencies.
+      Evidence: Standardized runtime validation on zod across src/local-protocol.ts, src/local-control.ts, src/mcp-context.ts, src/schedules.ts, src/automations.ts, src/abuse-gate.ts, and src/doctor.ts. Verified both zod (non-optional peer dep of @modelcontextprotocol/sdk) and typebox (used by 7 Pi tool definitions) are required in package.json (commit e8c5b19).
+- [x] No behavior changes to Codex/Claude execution, error types, or local control protocol compatibility.
+      Evidence: Preserved all Codex/Claude exports, error types, persisted store field schemas, flags, JSONL parsing, and local control protocol compatibility; verified via test/codex-backend.test.ts, test/claude-backend.test.ts, test/doctor.test.ts, and test/local-control.test.ts (commit e8c5b19).
+- [x] task check and task test pass.
+      Evidence: task check (tsc --noEmit, prettier --check, check:config) and task test (509 pass, 0 fail across 34 files) passed cleanly on commit e8c5b19.
