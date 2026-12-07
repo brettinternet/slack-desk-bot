@@ -1,11 +1,11 @@
 ---
 id: SDB-59
 title: Confine brokered Git execution against untrusted .git/config filters
-status: todo
+status: in-progress
 priority: high
 labels: [security, brokered]
 created: 2026-12-07T17:20:14Z
-updated: 2026-12-07T17:20:14Z
+updated: 2026-12-07T17:51:09Z
 ---
 
 `rawGit()` in `src/brokered-commands.ts` invokes `/usr/bin/git` unsandboxed as the service OS user with `-c safe.directory=<repo>`, which instructs Git to trust repo-local `.git/config`. Although `BASE_GIT_ARGUMENTS` disables `core.hooksPath`, `core.fsmonitor`, `diff.external`, and `credential.helper`, `git status` still executes repo-local `filter.<driver>.clean` and `filter.<driver>.process` commands declared in `.git/config` when referenced by `.gitattributes`. On an untrusted or nested checkout inside `SLACK_AGENT_CWD`, that grants arbitrary command execution as the service user with read access to `~/.pi/agent/auth.json`, `~/.config/slack-desk-bot/service.env`, and `control.sock`.
