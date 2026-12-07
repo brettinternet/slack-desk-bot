@@ -47,13 +47,7 @@ All settings are in [`.env.example`](.env.example). Run `task doctor` after any 
 SLACK_AGENT_BACKEND=pi
 ```
 
-Model comes from the gitignored `.pi/settings.json` in this repo (other fields ignored), falling back to the Pi agent directory's default:
-
-```json
-{ "defaultProvider": "openrouter", "defaultModel": "anthropic/claude-opus-4.5" }
-```
-
-`models.json` and `auth.json` come from the Pi agent directory shown by `task doctor`. Its extensions, skills, and prompt templates are not loaded. Tools are limited by `SLACK_AGENT_MODE` and `SLACK_AGENT_COMMAND_MODE`, checked again on every call.
+Model settings, `models.json`, and `auth.json` come from the Pi agent directory shown by `task doctor`. Its extensions, skills, and prompt templates are not loaded. Tools are limited by `SLACK_AGENT_MODE` and `SLACK_AGENT_COMMAND_MODE`, checked again on every call.
 
 Pi-only features: reading thread history on demand, DMing people, schedules, watches, the GitHub PR tool, brokered commands, and MCP context.
 

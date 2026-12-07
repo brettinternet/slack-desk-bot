@@ -1,10 +1,19 @@
 import { describe, expect, mock, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { loadConfig } from "../src/config.ts";
-import { checkClaudeReadiness, checkCodexReadiness, runDoctor } from "../src/doctor.ts";
+import {
+  checkClaudeReadiness,
+  checkCodexReadiness,
+  probeRunningHealthServer,
+  probeRunningLocalSocket,
+  runDoctor,
+} from "../src/doctor.ts";
+import { HealthState, startHealthServer, type ReadinessStatus } from "../src/health.ts";
+import { LOCAL_PROTOCOL_VERSION } from "../src/local-protocol.ts";
 
 const workspace = join(process.cwd(), "test");
 const valid = {
@@ -20,7 +29,9 @@ function dependencies() {
     slackAuth: mock(async () => ({ user_id: "U_BOT" })),
     slackCatchUpAccess: mock(async () => {}),
     portAvailable: mock(async () => true),
+    runningHealthStatus: mock(async (): Promise<ReadinessStatus | undefined> => undefined),
     socketAvailable: mock(async () => true),
+    runningLocalSocket: mock(async () => false),
     piReady: mock(async () => "Pi model test/model is available"),
     codexReady: mock(async () => "Codex CLI is ready"),
     claudeReady: mock(async () => "Claude Code is ready"),
@@ -397,6 +408,108 @@ describe("runDoctor", () => {
       message: "Slack auth.test failed; verify SLACK_BOT_TOKEN and reinstall the app if needed",
     });
     expect(JSON.stringify(result)).not.toContain("xoxb-test-secret");
+  });
+
+  test("passes when health port and local control socket belong to a running SlackDeskBot", async () => {
+    const checks = dependencies();
+    checks.portAvailable.mockImplementation(async () => false);
+    checks.runningHealthStatus.mockImplementation(async () => "ready");
+    checks.socketAvailable.mockImplementation(async () => false);
+    checks.runningLocalSocket.mockImplementation(async () => true);
+
+    const result = await runDoctor(valid, checks);
+
+    expect(result.ok).toBe(true);
+    expect(result.diagnostics).toContainEqual({
+      status: "pass",
+      check: "Health port",
+      message: "Health port 3210 is in use by a running SlackDeskBot (ready)",
+    });
+    expect(result.diagnostics).toContainEqual({
+      status: "pass",
+      check: "Local control socket",
+      message: "Local control socket is in use by a running SlackDeskBot",
+    });
+  });
+
+  test("warns when a running SlackDeskBot health server is not ready", async () => {
+    const checks = dependencies();
+    checks.portAvailable.mockImplementation(async () => false);
+    checks.runningHealthStatus.mockImplementation(async () => "degraded");
+
+    const result = await runDoctor(valid, checks);
+
+    expect(result.ok).toBe(true);
+    expect(result.diagnostics).toContainEqual({
+      status: "warning",
+      check: "Health port",
+      message: "Health port 3210 is in use by a running SlackDeskBot (degraded)",
+    });
+  });
+
+  test("probes live health servers and rejects unrelated HTTP listeners", async () => {
+    const state = new HealthState();
+    state.setSlackConnection("connected");
+    const healthServer = startHealthServer(0, { state });
+    const unrelatedServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => Response.json({ status: "ready" }),
+    });
+    try {
+      expect(await probeRunningHealthServer(healthServer.port!)).toBe("ready");
+      state.setSlackConnection("reconnecting");
+      expect(await probeRunningHealthServer(healthServer.port!)).toBe("degraded");
+      expect(await probeRunningHealthServer(unrelatedServer.port!)).toBeUndefined();
+    } finally {
+      healthServer.stop(true);
+      unrelatedServer.stop(true);
+    }
+  });
+
+  test("probes live local control sockets and rejects non-protocol listeners or regular files", async () => {
+    const root = mkdtempSync(join(tmpdir(), "slack-desk-doctor-sock-"));
+    const protocolSocket = join(root, "protocol.sock");
+    const otherSocket = join(root, "other.sock");
+    const regularFile = join(root, "file.sock");
+    writeFileSync(regularFile, "");
+
+    const protocolServer = createServer((socket) => {
+      socket.once("data", (chunk) => {
+        const request = JSON.parse(String(chunk).trim()) as { requestId: string };
+        socket.write(
+          `${JSON.stringify({
+            v: LOCAL_PROTOCOL_VERSION,
+            type: "response",
+            requestId: request.requestId,
+            ok: false,
+            error: "Attach to a session first",
+          })}\n`,
+        );
+      });
+    });
+    const otherServer = createServer((socket) => {
+      socket.once("data", () => {
+        socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
+      });
+    });
+
+    await Promise.all([
+      new Promise<void>((resolve) => protocolServer.listen(protocolSocket, resolve)),
+      new Promise<void>((resolve) => otherServer.listen(otherSocket, resolve)),
+    ]);
+
+    try {
+      expect(await probeRunningLocalSocket(protocolSocket)).toBe(true);
+      expect(await probeRunningLocalSocket(otherSocket)).toBe(false);
+      expect(await probeRunningLocalSocket(regularFile)).toBe(false);
+    } finally {
+      await Promise.all([
+        new Promise<void>((resolve) => protocolServer.close(() => resolve())),
+        new Promise<void>((resolve) => otherServer.close(() => resolve())),
+      ]);
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test("reports occupied health ports and unavailable Pi authentication", async () => {

@@ -400,6 +400,18 @@ describe("SlackAgent transport", () => {
         state: "inactive",
         lastActiveAt: now - 60_000,
       },
+      {
+        conversationId: "C_LEFT:1709999901.000100",
+        sessionId: "session-left",
+        state: "inactive",
+        lastActiveAt: now - 60_000,
+      },
+      {
+        conversationId: "C_DELETED_THREAD:1709999902.000100",
+        sessionId: "session-deleted-thread",
+        state: "inactive",
+        lastActiveAt: now - 60_000,
+      },
     ];
     const operatorLogs: StructuredLog[] = [];
     const agent = new SlackAgent({
@@ -410,15 +422,26 @@ describe("SlackAgent transport", () => {
       operatorLog: (record) => operatorLogs.push(record),
       catchUp: { statePath, cooldownMs: 0, now: () => now },
     });
-    app.client.conversations.replies.mockImplementationOnce(async () => {
-      throw Object.assign(new Error("An API error occurred: channel_not_found"), {
-        data: { error: "channel_not_found" },
+    app.client.conversations.replies
+      .mockImplementationOnce(async () => {
+        throw Object.assign(new Error("An API error occurred: channel_not_found"), {
+          data: { error: "channel_not_found" },
+        });
+      })
+      .mockImplementationOnce(async () => {
+        throw Object.assign(new Error("An API error occurred: not_in_channel"), {
+          data: { error: "not_in_channel" },
+        });
+      })
+      .mockImplementationOnce(async () => {
+        throw Object.assign(new Error("An API error occurred: thread_not_found"), {
+          data: { error: "thread_not_found" },
+        });
       });
-    });
 
     try {
       await agent.start();
-      await waitUntil(() => app.client.conversations.replies.mock.calls.length === 1);
+      await waitUntil(() => app.client.conversations.replies.mock.calls.length === 3);
       await Bun.sleep(10);
       expect(operatorLogs.filter((record) => record.event === "operator_error")).toEqual([]);
       expect(JSON.parse(await Bun.file(statePath).text()).lastReconciledAt).toBe(now);

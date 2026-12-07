@@ -39,6 +39,7 @@ export interface OperatorErrorLog {
   component: "slack" | "pi" | "codex" | "claude" | "schedules" | "automations" | "github";
   message: string;
   error_type: string;
+  error_code?: string;
   request_id?: string;
   moved_to?: string;
 }

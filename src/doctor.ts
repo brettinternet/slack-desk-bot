@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { constants, realpathSync } from "node:fs";
 import { access, lstat, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -34,8 +35,13 @@ import {
 } from "./claude-backend.ts";
 import { loadConfig, type Config } from "./config.ts";
 import { isConversationStoreCorrupt } from "./conversation-store.ts";
+import type { ReadinessStatus } from "./health.ts";
+import {
+  isLocalServerMessage,
+  LOCAL_PROTOCOL_VERSION,
+  MAX_LOCAL_FRAME_BYTES,
+} from "./local-protocol.ts";
 import { PI_RESOURCE_POLICY_DESCRIPTION } from "./pi-backend.ts";
-import { applyServicePiModel } from "./service-pi-settings.ts";
 
 export type DoctorStatus = "pass" | "fail" | "warning";
 
@@ -60,7 +66,9 @@ interface DoctorDependencies {
   slackAuth?: (token: string) => Promise<SlackAuthentication>;
   slackCatchUpAccess?: (token: string) => Promise<void>;
   portAvailable?: (port: number) => Promise<boolean>;
+  runningHealthStatus?: (port: number) => Promise<ReadinessStatus | undefined>;
   socketAvailable?: (path: string) => Promise<boolean>;
+  runningLocalSocket?: (path: string) => Promise<boolean>;
   piReady?: (workspace: string) => Promise<string>;
   codexReady?: (config: Config) => Promise<string>;
   claudeReady?: (config: Config) => Promise<string>;
@@ -198,6 +206,99 @@ export async function isPortAvailable(port: number): Promise<boolean> {
     });
     server.listen({ host: "127.0.0.1", port, exclusive: true }, () => {
       server.close((error) => (error ? reject(error) : resolve(true)));
+    });
+  });
+}
+
+function isHealthSnapshotStatus(value: unknown): value is ReadinessStatus {
+  return value === "ready" || value === "degraded" || value === "unhealthy";
+}
+
+function parseHealthSnapshotStatus(body: unknown): ReadinessStatus | undefined {
+  if (typeof body !== "object" || body === null) return undefined;
+  const snapshot = body as Record<string, unknown>;
+  if (!isHealthSnapshotStatus(snapshot.status)) return undefined;
+  if (typeof snapshot.started_at !== "string" || typeof snapshot.uptime_ms !== "number") {
+    return undefined;
+  }
+  const slack = snapshot.slack as Record<string, unknown> | null | undefined;
+  const backend = snapshot.backend as Record<string, unknown> | null | undefined;
+  const queue = snapshot.queue as Record<string, unknown> | null | undefined;
+  if (
+    typeof slack !== "object" ||
+    slack === null ||
+    typeof slack.connection !== "string" ||
+    typeof backend !== "object" ||
+    backend === null ||
+    typeof backend.available !== "boolean" ||
+    typeof queue !== "object" ||
+    queue === null ||
+    typeof queue.active !== "number"
+  ) {
+    return undefined;
+  }
+  return snapshot.status;
+}
+
+export async function probeRunningHealthServer(port: number): Promise<ReadinessStatus | undefined> {
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/readyz`, {
+      signal: AbortSignal.timeout(1_000),
+    });
+    if (response.status !== 200 && response.status !== 503) return undefined;
+    return parseHealthSnapshotStatus(await response.json());
+  } catch {
+    return undefined;
+  }
+}
+
+export async function probeRunningLocalSocket(path: string): Promise<boolean> {
+  try {
+    const metadata = await lstat(path);
+    const uid = process.getuid?.();
+    if (!metadata.isSocket() || (uid !== undefined && metadata.uid !== uid)) return false;
+  } catch {
+    return false;
+  }
+
+  return new Promise((resolve) => {
+    const requestId = randomUUID();
+    const socket = createConnection(path);
+    let buffer = "";
+    let settled = false;
+
+    const finish = (running: boolean): void => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(running);
+    };
+
+    socket.setEncoding("utf8");
+    socket.setTimeout(1_000, () => finish(false));
+    socket.once("error", () => finish(false));
+    socket.once("close", () => finish(false));
+    socket.once("connect", () => {
+      socket.write(`${JSON.stringify({ v: LOCAL_PROTOCOL_VERSION, type: "status", requestId })}\n`);
+    });
+    socket.on("data", (chunk) => {
+      buffer += String(chunk);
+      if (Buffer.byteLength(buffer) > MAX_LOCAL_FRAME_BYTES) {
+        finish(false);
+        return;
+      }
+      const newline = buffer.indexOf("\n");
+      if (newline < 0) return;
+      try {
+        const message: unknown = JSON.parse(buffer.slice(0, newline));
+        finish(
+          isLocalServerMessage(message) &&
+            message.type === "response" &&
+            message.requestId === requestId,
+        );
+      } catch {
+        finish(false);
+      }
     });
   });
 }
@@ -380,7 +481,6 @@ export async function checkPiReadiness(workspace: string): Promise<string> {
   const agentDir = getAgentDir();
   const authPath = join(agentDir, "auth.json");
   const settings = SettingsManager.create(workspace, agentDir, { projectTrusted: false });
-  applyServicePiModel(settings);
   const settingsErrors = settings.drainErrors();
   if (settingsErrors.length > 0)
     throw new Error("Pi settings could not be read; run `pi` to repair them");
@@ -532,14 +632,33 @@ export async function runDoctor(
 
   try {
     const available = await (dependencies.portAvailable ?? isPortAvailable)(config.healthPort);
-    diagnostic(
-      diagnostics,
-      available ? "pass" : "fail",
-      "Health port",
-      available
-        ? `Health port ${config.healthPort} is available`
-        : `Health port ${config.healthPort} is unavailable; stop its listener or change SLACK_AGENT_HEALTH_PORT`,
-    );
+    if (available) {
+      diagnostic(
+        diagnostics,
+        "pass",
+        "Health port",
+        `Health port ${config.healthPort} is available`,
+      );
+    } else {
+      const runningStatus = await (dependencies.runningHealthStatus ?? probeRunningHealthServer)(
+        config.healthPort,
+      );
+      if (runningStatus) {
+        diagnostic(
+          diagnostics,
+          runningStatus === "ready" ? "pass" : "warning",
+          "Health port",
+          `Health port ${config.healthPort} is in use by a running SlackDeskBot (${runningStatus})`,
+        );
+      } else {
+        diagnostic(
+          diagnostics,
+          "fail",
+          "Health port",
+          `Health port ${config.healthPort} is unavailable; stop its listener or change SLACK_AGENT_HEALTH_PORT`,
+        );
+      }
+    }
   } catch {
     diagnostic(diagnostics, "fail", "Health port", "Health port availability could not be checked");
   }
@@ -548,14 +667,30 @@ export async function runDoctor(
     const available = await (dependencies.socketAvailable ?? isLocalSocketAvailable)(
       config.socketPath,
     );
-    diagnostic(
-      diagnostics,
-      available ? "pass" : "fail",
-      "Local control socket",
-      available
-        ? "Local control socket path is available"
-        : "Local control socket path is occupied or unsafe",
-    );
+    if (available) {
+      diagnostic(
+        diagnostics,
+        "pass",
+        "Local control socket",
+        "Local control socket path is available",
+      );
+    } else if (
+      await (dependencies.runningLocalSocket ?? probeRunningLocalSocket)(config.socketPath)
+    ) {
+      diagnostic(
+        diagnostics,
+        "pass",
+        "Local control socket",
+        "Local control socket is in use by a running SlackDeskBot",
+      );
+    } else {
+      diagnostic(
+        diagnostics,
+        "fail",
+        "Local control socket",
+        "Local control socket path is occupied or unsafe",
+      );
+    }
   } catch {
     diagnostic(
       diagnostics,

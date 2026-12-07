@@ -96,6 +96,11 @@ const DEFAULT_CATCH_UP_LOOKBACK_MS = 24 * 60 * 60 * 1_000;
 const DEFAULT_CATCH_UP_COOLDOWN_MS = 5 * 60 * 1_000;
 const DEFAULT_CATCH_UP_MAX_MESSAGES = 10;
 const DEFAULT_CATCH_UP_MAX_HISTORY_REQUESTS = 25;
+const INACCESSIBLE_CATCH_UP_ERRORS = new Set([
+  "channel_not_found",
+  "not_in_channel",
+  "thread_not_found",
+]);
 const MAX_DIRECT_MESSAGES_PER_REQUEST = 5;
 interface DeliveryResult {
   outcome: "success" | "partial" | "failure";
@@ -572,7 +577,8 @@ export class SlackAgent {
           if (candidate && !store.hasProcessed(candidate.key)) candidates.push(candidate);
         }
       } catch (error) {
-        if (slackApiError(error) === "channel_not_found") continue;
+        const apiError = slackApiError(error);
+        if (apiError && INACCESSIBLE_CATCH_UP_ERRORS.has(apiError)) continue;
         complete = false;
         this.reportCatchUpError("Unable to read a Slack conversation during catch-up", error);
       }
@@ -677,11 +683,13 @@ export class SlackAgent {
   }
 
   private reportCatchUpError(message: string, error: unknown): void {
+    const apiError = slackApiError(error);
     (this.options.operatorLog ?? writeStructuredLog)({
       event: "operator_error",
       component: "slack",
       message,
       error_type: errorType(error),
+      ...(apiError ? { error_code: apiError } : {}),
     });
   }
 

@@ -39,7 +39,6 @@ import {
 } from "./automation-tool.ts";
 import { GITHUB_PR_TOOL, type GitHubPrReader, githubPrTool } from "./github-pr-tool.ts";
 import { type DiscoveredMcpTool, McpContextProvider, mcpContextTools } from "./mcp-context.ts";
-import { applyServicePiModel } from "./service-pi-settings.ts";
 import {
   slackThreadHistoryTool,
   THREAD_HISTORY_TOOL,
@@ -206,7 +205,6 @@ export function createPiResources(workspace: string, options: PiResourceOptions 
   ];
   const allowedTools = toolsForMode(options.mode ?? "read-only", commandMode, contextToolNames);
   const settingsManager = SettingsManager.create(workspace, agentDir, { projectTrusted: false });
-  applyServicePiModel(settingsManager);
   const resourceLoader = new DefaultResourceLoader({
     cwd: workspace,
     agentDir,
