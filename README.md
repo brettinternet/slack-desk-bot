@@ -338,7 +338,7 @@ Every admitted turn has a budget for tool calls, research calls (web, MCP, and G
 
 Standard budgets fit normal engineering questions, and elevated ones are bounded too; wall time never exceeds `SLACK_AGENT_TIMEOUT_MS`. High-budget means explicitly asking for open-ended or exhaustive research, or large source, search, or tool-call counts. Detailed or in-depth engineering questions aren't high-budget. Whether work is worth a larger budget is decided by operator authorization, not by a model judging how serious the request seems. The exact thresholds and matching rules are deliberately left out of this document.
 
-Operators are exempt from content rules and can't be blocked. Blocks and grants are stored in `abuse-state.json` beside the control socket, and a corrupt file stops startup rather than silently unblocking anyone. Abuse events are reason-coded (`duplicate`, `spam`, `high_budget`, `cooldown`, `blocked`, `tool_budget`, `research_budget`, `output_budget`) with user and conversation IDs only. They're logged once per dedupe window and kept in memory for `slack-desk abuse list`. Prompts and file contents are never recorded.
+Operators are exempt from content rules and can't be blocked. Blocks and grants are stored in `abuse-state.json` beside the control socket (on Linux with `XDG_RUNTIME_DIR`: `~/.local/state/slack-desk-bot/`), and a corrupt file stops startup rather than silently unblocking anyone. Abuse events are reason-coded (`duplicate`, `spam`, `high_budget`, `cooldown`, `blocked`, `tool_budget`, `research_budget`, `output_budget`) with user and conversation IDs only. They're logged once per dedupe window and kept in memory for `slack-desk abuse list`. Prompts and file contents are never recorded.
 
 ## Health
 
@@ -401,7 +401,7 @@ To roll back, unload the LaunchAgent, check out the previous tag, and reinstall.
 
 ### Backup
 
-Stop the service first. Only session data needs backing up.
+Stop the service first. Back up the session directory (plus `<home>.service/conversations.json` for Codex/Claude) and the durable state files beside the socket (`schedules.json`, `automations.json`, `abuse-state.json`, `slack-catch-up.json`, `slack-denials.json`, `slack-thread-replies.json`; on Linux with `XDG_RUNTIME_DIR`: `~/.local/state/slack-desk-bot/`).
 
 ```sh
 tar -C "$HOME/Library/Application Support/SlackDeskBot" -czf "sessions-$(date +%Y%m%d).tgz" sessions
@@ -423,16 +423,16 @@ Never merge session directories or run two instances against one.
 
 ## Security
 
-| Control       | Behavior                                                                                     |
-| ------------- | -------------------------------------------------------------------------------------------- |
-| Invocation    | `SLACK_ALLOWED_USER_IDS` (Profile → More → Copy member ID); operators can cancel any request |
-| Default tools | `read`, `grep`, `find`, `ls`. `read-write` adds `edit`, `write` and allows one conversation  |
-| Path scope    | Confined to `SLACK_AGENT_CWD`; symlinks resolved                                             |
-| Blocked paths | `.env*` (not templates), `.ssh`, `.git/`, keys, cloud creds, `.netrc`, `.npmrc`, `.pypirc`   |
-| Repo `.pi/`   | Cannot inject extensions, settings, or prompts                                               |
-| Socket        | `0600` in a `0700` dir, no TCP; any same-user process is the operator                        |
+| Control       | Behavior                                                                                                  |
+| ------------- | --------------------------------------------------------------------------------------------------------- |
+| Invocation    | `SLACK_ALLOWED_USER_IDS` (Profile → More → Copy member ID); operators can cancel any request              |
+| Default tools | `read`, `grep`, `find`, `ls`. `read-write` adds `edit`, `write` and allows one conversation               |
+| Path scope    | Confined to `SLACK_AGENT_CWD`; symlinks resolved                                                          |
+| Blocked paths | `.env`, `.env.*` (including templates), `.ssh`, `.git/`, keys, cloud creds, `.netrc`, `.npmrc`, `.pypirc` |
+| Repo `.pi/`   | Cannot inject extensions, settings, or prompts                                                            |
+| Socket        | `0600` in a `0700` dir, no TCP; any same-user process is the operator                                     |
 
-Path blocking isn't secret detection, so use a checkout without secrets. User-level Pi extensions in `~/.pi/agent` run as trusted code.
+Path blocking isn't secret detection, so use a checkout without secrets. User-level Pi extensions, skills, and prompt templates in `~/.pi/agent` are not loaded (`noExtensions: true`); only the service's built-in tool extensions run.
 
 Codex and Claude also run under Seatbelt. They can read only the workspace, their install root, and their session home, and can write only to the session home (Claude also writes to `/tmp/claude-<uid>`, `/tmp/cc-socks`, and the workspace in read-write mode). Commands get no service environment. Codex's `auth.json` is readable by Codex but not by commands it runs.
 
@@ -444,4 +444,6 @@ task test
 task fix      # format
 ```
 
-To add a backend, implement `AgentBackend` ([`src/agent.ts`](src/agent.ts)), select it in [`src/application.ts`](src/application.ts), and keep it narrow: conversation ID + prompt in, text out. Hum exposes processes to coding agents via [`.mcp.json`](.mcp.json).
+To add a backend, implement `AgentBackend` ([`src/agent.ts`](src/agent.ts)), register it in [`src/backend-table.ts`](src/backend-table.ts), and keep it narrow: conversation ID + prompt in, text out. Hum exposes processes to coding agents via [`.mcp.json`](.mcp.json).
+
+`package.json` patches `@slack/socket-mode` to import `undici-real` because Bun 1.4.4's built-in `undici` shim ignores custom `Agent({ connect })` dispatchers on `WebSocket`, preventing `SlackWebSocket` from capturing and force-destroying stalled peer sockets during cleanup. Remove `patches/@slack%2Fsocket-mode@3.2.0.patch` and `undici-real` once Bun honors `WebSocket` `{ dispatcher }` `connect` hooks (tracked in [`test/config-documents.test.ts`](test/config-documents.test.ts)).

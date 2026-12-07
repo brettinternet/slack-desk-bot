@@ -12,12 +12,165 @@ async function yaml(path: string): Promise<Record<string, any>> {
 }
 
 describe("configuration documents", () => {
-  test("CI runs the Seatbelt suite on macOS", async () => {
+  test("CI runs macOS-sensitive and Seatbelt suites on macOS", async () => {
     const workflow = await yaml(".github/workflows/ci.yaml");
     expect(workflow.jobs?.seatbelt).toMatchObject({
       "runs-on": "macos-latest",
-      steps: expect.arrayContaining([{ run: "bun test test/seatbelt.test.ts" }]),
+      steps: expect.arrayContaining([
+        {
+          run: [
+            "bun test",
+            "test/seatbelt.test.ts",
+            "test/workspace-policy.test.ts",
+            "test/sensitive-paths.test.ts",
+            "test/codex-backend.test.ts",
+            "test/claude-backend.test.ts",
+            "test/brokered-commands.test.ts",
+          ].join(" "),
+        },
+      ]),
     });
+  });
+
+  test("@slack/socket-mode patch remains necessary for WebSocket dispatcher socket capture on Bun", async () => {
+    const pkg = JSON.parse(await readFile("package.json", "utf8")) as {
+      dependencies?: Record<string, string>;
+      patchedDependencies?: Record<string, string>;
+    };
+    const patchPath = pkg.patchedDependencies?.["@slack/socket-mode@3.2.0"];
+    expect(patchPath).toBe("patches/@slack%2Fsocket-mode@3.2.0.patch");
+    expect(pkg.dependencies?.["undici-real"]).toBeDefined();
+    expect(await Bun.file(patchPath!).exists()).toBe(true);
+
+    const { createRequire } = await import("node:module");
+    const { channel } = await import("node:diagnostics_channel");
+    const req = createRequire(import.meta.url);
+
+    async function probeWebSocketContract(modName: string) {
+      const mod = req(modName) as any;
+      let capturedSocket = false;
+      let serverPingOk = false;
+      let pongOk = false;
+      let messageOk = false;
+      let closeOk = false;
+
+      const server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch(request, srv) {
+          if (srv.upgrade(request)) return;
+          return new Response("upgrade required", { status: 426 });
+        },
+        websocket: {
+          open(socket) {
+            socket.send("hello");
+            socket.ping("server-ping");
+          },
+          message() {},
+        },
+      });
+
+      const pingChannel = channel("undici:websocket:ping");
+      const pongChannel = channel("undici:websocket:pong");
+      let ws: any;
+      const onPing = (msg: any) => {
+        if (
+          msg?.websocket === ws &&
+          Buffer.isBuffer(msg?.payload) &&
+          msg.payload.toString() === "server-ping"
+        ) {
+          serverPingOk = true;
+        }
+      };
+      const onPong = (msg: any) => {
+        if (
+          msg?.websocket === ws &&
+          Buffer.isBuffer(msg?.payload) &&
+          msg.payload.toString() === "ping-check"
+        ) {
+          pongOk = true;
+        }
+      };
+      pingChannel.subscribe(onPing);
+      pongChannel.subscribe(onPong);
+
+      try {
+        const baseConnect = mod.buildConnector({ allowH2: false });
+        const dispatcher = new mod.Agent({
+          connect: (opts: any, cb: any) => {
+            baseConnect(opts, (err: any, socket: any) => {
+              capturedSocket = Boolean(socket && typeof socket.destroy === "function");
+              cb(err, socket);
+            });
+          },
+        });
+        ws = new mod.WebSocket(`ws://127.0.0.1:${server.port}/`, { dispatcher });
+
+        const messageReceived = new Promise<void>((resolve) => {
+          ws.addEventListener("message", (event: any) => {
+            messageOk = event instanceof mod.MessageEvent && event.data === "hello";
+            resolve();
+          });
+        });
+        const closeReceived = new Promise<void>((resolve) => {
+          ws.addEventListener("close", (event: any) => {
+            closeOk = event instanceof mod.CloseEvent;
+            resolve();
+          });
+        });
+
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error("open timeout")), 1500);
+          ws.addEventListener("open", () => {
+            clearTimeout(timer);
+            resolve();
+          });
+          ws.addEventListener("error", (event: any) => {
+            clearTimeout(timer);
+            reject(event.error ?? new Error(event.message ?? "ws error"));
+          });
+        });
+
+        await messageReceived;
+        mod.ping(ws, Buffer.from("ping-check"));
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            clearInterval(poll);
+            reject(new Error("ping/pong timeout"));
+          }, 1000);
+          const poll = setInterval(() => {
+            if (serverPingOk && pongOk) {
+              clearTimeout(timer);
+              clearInterval(poll);
+              resolve();
+            }
+          }, 10);
+        });
+
+        ws.close(1000);
+        await Promise.race([closeReceived, new Promise((resolve) => setTimeout(resolve, 500))]);
+        return { capturedSocket, serverPingOk, pongOk, messageOk, closeOk };
+      } finally {
+        pingChannel.unsubscribe(onPing);
+        pongChannel.unsubscribe(onPong);
+        server.stop(true);
+      }
+    }
+
+    // undici-real satisfies SlackWebSocket's full contract including defaultSocket capture.
+    expect(await probeWebSocketContract("undici-real")).toEqual({
+      capturedSocket: true,
+      serverPingOk: true,
+      pongOk: true,
+      messageOk: true,
+      closeOk: true,
+    });
+
+    // Upstream removal condition: when Bun's built-in `undici` honors WebSocket `{ dispatcher }`
+    // `Agent({ connect })` hooks (so `capturedSocket` becomes true), remove
+    // `patches/@slack%2Fsocket-mode@3.2.0.patch` and the `undici-real` alias from package.json.
+    const bunUndici = await probeWebSocketContract("undici");
+    expect(bunUndici.capturedSocket).toBe(false);
   });
 
   test("container image is validated and published to GHCR", async () => {
