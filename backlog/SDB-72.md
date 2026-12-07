@@ -1,11 +1,11 @@
 ---
 id: SDB-72
 title: Fix operator CLI/IPC ergonomics, add automation CLI commands, and remove 256 KiB listing ceiling
-status: in-progress
+status: done
 priority: medium
 labels: [product, cli]
 created: 2026-12-07T17:22:08Z
-updated: 2026-12-07T17:43:50Z
+updated: 2026-12-07T17:44:37Z
 ---
 
 Local operator workflows across `slack-desk`, `LocalControlServer`, `ConversationCoordinator`, and `slack-desk-mcp` have several missing commands and friction bugs:
