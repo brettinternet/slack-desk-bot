@@ -46,6 +46,7 @@ describe("conversation store", () => {
     ["truncated", '{"version":1,"conversations":{"C1:1":'],
     ["wrong version", '{"version":99,"conversations":{}}'],
     ["unexpected shape", '{"version":1}'],
+    ["array conversations shape", '{"version":1,"conversations":[]}'],
   ] as const) {
     test(`quarantines a ${label} store and starts empty`, () => {
       const { directory, path } = fixture();
