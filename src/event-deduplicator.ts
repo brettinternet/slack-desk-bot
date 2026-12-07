@@ -1,5 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
-import { quarantineFile, writeJsonAtomic } from "./json-file.ts";
+import { JsonStateStore } from "./json-file.ts";
+import type { LogWriter } from "./log.ts";
 
 const DEFAULT_TTL_MS = 10 * 60_000;
 const STORE_VERSION = 1;
@@ -8,6 +8,7 @@ const MAX_PERSISTED_IDS = 500;
 interface EventDeduplicatorOptions {
   ttlMs?: number;
   statePath?: string;
+  log?: LogWriter;
 }
 
 interface StoredEventDeduplicatorState {
@@ -18,11 +19,32 @@ interface StoredEventDeduplicatorState {
 export class EventDeduplicator {
   private readonly expirations = new Map<string, number>();
   private readonly ttlMs: number;
-  private readonly statePath: string | undefined;
+  private readonly store: JsonStateStore<StoredEventDeduplicatorState> | undefined;
 
   constructor(options: EventDeduplicatorOptions = {}) {
     this.ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
-    this.statePath = options.statePath;
+    this.store = options.statePath
+      ? new JsonStateStore<StoredEventDeduplicatorState>({
+          path: options.statePath,
+          onCorrupt: "quarantine",
+          component: "slack",
+          errorType: "CorruptEventDeduplicatorStore",
+          corruptMessage: "Event deduplicator store unreadable; moved aside",
+          log: options.log,
+          parse: (raw) => {
+            const stored = raw as StoredEventDeduplicatorState | null;
+            if (
+              !stored ||
+              typeof stored !== "object" ||
+              stored.version !== STORE_VERSION ||
+              !Array.isArray(stored.expirations)
+            ) {
+              throw new Error("invalid event deduplicator state");
+            }
+            return stored;
+          },
+        })
+      : undefined;
     this.load(Date.now());
   }
 
@@ -35,7 +57,7 @@ export class EventDeduplicator {
 
     const expiresAt = now + this.ttlMs;
     for (const id of ids) this.expirations.set(id, expiresAt);
-    while (this.statePath && this.expirations.size > MAX_PERSISTED_IDS) {
+    while (this.store && this.expirations.size > MAX_PERSISTED_IDS) {
       const oldest = this.expirations.keys().next().value;
       if (oldest === undefined) break;
       this.expirations.delete(oldest);
@@ -45,38 +67,27 @@ export class EventDeduplicator {
   }
 
   private load(now: number): void {
-    if (!this.statePath || !existsSync(this.statePath)) return;
-    try {
-      const stored = JSON.parse(
-        readFileSync(this.statePath, "utf8"),
-      ) as StoredEventDeduplicatorState;
-      if (stored.version !== STORE_VERSION || !Array.isArray(stored.expirations)) {
-        throw new Error("invalid event deduplicator state");
+    const stored = this.store?.load();
+    if (!stored) return;
+    for (const expiration of stored.expirations.slice(-MAX_PERSISTED_IDS)) {
+      if (
+        typeof expiration?.id === "string" &&
+        Number.isFinite(expiration.expiresAt) &&
+        expiration.expiresAt > now
+      ) {
+        this.expirations.set(expiration.id, expiration.expiresAt);
       }
-      for (const expiration of stored.expirations.slice(-MAX_PERSISTED_IDS)) {
-        if (
-          typeof expiration?.id === "string" &&
-          Number.isFinite(expiration.expiresAt) &&
-          expiration.expiresAt > now
-        ) {
-          this.expirations.set(expiration.id, expiration.expiresAt);
-        }
-      }
-    } catch {
-      try {
-        quarantineFile(this.statePath);
-      } catch {}
     }
   }
 
   private save(): void {
-    if (!this.statePath) return;
+    if (!this.store) return;
     const state: StoredEventDeduplicatorState = {
       version: STORE_VERSION,
       expirations: [...this.expirations].map(([id, expiresAt]) => ({ id, expiresAt })),
     };
     try {
-      writeJsonAtomic(this.statePath, state);
+      this.store.save(state);
     } catch {}
   }
 }

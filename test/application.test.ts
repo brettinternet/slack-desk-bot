@@ -1,10 +1,10 @@
 import { describe, expect, mock, test } from "bun:test";
 import { createServer } from "node:net";
 import type { AutomationService } from "../src/automations.ts";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { QueueSnapshot } from "../src/agent.ts";
-import { scheduleStorePath, startApplication } from "../src/application.ts";
+import { resolveServiceStatePaths, resolveStateDir, startApplication } from "../src/application.ts";
 import type { Config } from "../src/config.ts";
 import type { StructuredLog } from "../src/log.ts";
 import { SlackAuthenticationError } from "../src/slack.ts";
@@ -114,22 +114,42 @@ describe("application startup", () => {
       }),
     ).rejects.toThrow("gh login is unavailable to the service");
   });
-  test("keeps Linux runtime sockets separate from persistent schedules", () => {
+  test("resolves all Linux durable state files outside XDG_RUNTIME_DIR", () => {
     const runtimeDir = "/run/user/1234";
+    const expectedStateDir = join(homedir(), ".local", "state", "slack-desk-bot");
     expect(
-      scheduleStorePath(
-        `${runtimeDir}/control.sock`,
-        { XDG_RUNTIME_DIR: runtimeDir },
-        "linux",
-      ).startsWith(runtimeDir),
-    ).toBe(false);
+      resolveStateDir(`${runtimeDir}/control.sock`, { XDG_RUNTIME_DIR: runtimeDir }, "linux"),
+    ).toBe(expectedStateDir);
     expect(
-      scheduleStorePath(
-        "/var/lib/slack-desk/control.sock",
+      resolveStateDir(
+        `${runtimeDir}/nested/control.sock`,
         { XDG_RUNTIME_DIR: runtimeDir },
         "linux",
       ),
-    ).toBe("/var/lib/slack-desk/schedules.json");
+    ).toBe(expectedStateDir);
+    expect(
+      resolveServiceStatePaths(
+        `${runtimeDir}/control.sock`,
+        { XDG_RUNTIME_DIR: runtimeDir },
+        "linux",
+      ),
+    ).toEqual({
+      abuseStatePath: join(expectedStateDir, "abuse-state.json"),
+      schedulesPath: join(expectedStateDir, "schedules.json"),
+      automationsPath: join(expectedStateDir, "automations.json"),
+      denialStatePath: join(expectedStateDir, "slack-denials.json"),
+      threadReplyStatePath: join(expectedStateDir, "slack-thread-replies.json"),
+      catchUpStatePath: join(expectedStateDir, "slack-catch-up.json"),
+    });
+    expect(
+      resolveStateDir("/var/lib/slack-desk/control.sock", { XDG_RUNTIME_DIR: runtimeDir }, "linux"),
+    ).toBe("/var/lib/slack-desk");
+    expect(
+      resolveStateDir("/run/user/12345/control.sock", { XDG_RUNTIME_DIR: runtimeDir }, "linux"),
+    ).toBe("/run/user/12345");
+    expect(
+      resolveStateDir(`${runtimeDir}/control.sock`, { XDG_RUNTIME_DIR: runtimeDir }, "darwin"),
+    ).toBe(runtimeDir);
   });
   test("assembles startup, reports readiness, and shuts down gracefully", async () => {
     const agent = backend();

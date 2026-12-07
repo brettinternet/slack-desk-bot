@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { StructuredLog } from "../src/log.ts";
 import { ThreadReplyStore } from "../src/thread-reply-store.ts";
 
 describe("ThreadReplyStore", () => {
@@ -31,7 +32,9 @@ describe("ThreadReplyStore", () => {
   test("keeps routing in memory when the state file cannot be written", () => {
     const directory = mkdtempSync(join(tmpdir(), "slack-thread-replies-"));
     try {
-      const store = new ThreadReplyStore(join(directory, "missing", "pending.json"));
+      const blocker = join(directory, "not-a-directory");
+      writeFileSync(blocker, "occupied");
+      const store = new ThreadReplyStore(join(blocker, "pending.json"));
       store.set("C1:1", "U_BRETT");
       expect(store.expects("C1:1", "U_BRETT")).toBe(true);
       store.clear("C1:1");
@@ -41,13 +44,23 @@ describe("ThreadReplyStore", () => {
     }
   });
 
-  test("ignores corrupt persisted state instead of treating it as an open question", () => {
+  test("quarantines corrupt persisted state and emits an operator_error log", () => {
     const directory = mkdtempSync(join(tmpdir(), "slack-thread-replies-"));
+    const logs: StructuredLog[] = [];
     try {
       const path = join(directory, "pending.json");
       writeFileSync(path, "invalid json");
-      const store = new ThreadReplyStore(path);
+      const store = new ThreadReplyStore(path, Date.now, (entry) => logs.push(entry));
       expect(store.expects("C1:1", "U_BRETT")).toBe(false);
+      expect(readdirSync(directory).some((name) => name.includes(".corrupt-"))).toBe(true);
+      expect(logs).toEqual([
+        expect.objectContaining({
+          event: "operator_error",
+          component: "slack",
+          error_type: "CorruptThreadReplyStore",
+          moved_to: expect.stringContaining(".corrupt-"),
+        }),
+      ]);
       store.set("C1:1", "U_BRETT");
       expect(new ThreadReplyStore(path).expects("C1:1", "U_BRETT")).toBe(true);
     } finally {

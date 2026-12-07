@@ -29,7 +29,6 @@ import {
   type DirectMessageSender,
   slackDirectMessageTool,
 } from "./direct-message-tool.ts";
-import { writeStructuredLog } from "./log.ts";
 import { SCHEDULE_TOOL, slackScheduleTool, type ScheduleActions } from "./schedule-tool.ts";
 import {
   AUTOMATION_TOOL,
@@ -261,14 +260,8 @@ export class PiBackend implements AgentBackend {
         typeof mapping.sessionFile === "string" &&
         Number.isFinite(mapping.lastActiveAt) &&
         Number.isFinite(mapping.messageCount),
-      ({ movedTo }) =>
-        writeStructuredLog({
-          event: "operator_error",
-          component: "pi",
-          message: "Conversation store was unreadable; moved aside and started empty",
-          error_type: "CorruptConversationStore",
-          moved_to: movedTo,
-        }),
+      undefined,
+      { component: "pi" },
     );
     for (const [conversationId, mapping] of this.store.load()) {
       this.mappings.set(conversationId, mapping);

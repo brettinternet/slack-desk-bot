@@ -9,7 +9,7 @@ import {
 import { AbuseGate } from "./abuse-gate.ts";
 import { BACKENDS } from "./backend-table.ts";
 import type { DmAuditConversationsPage, DmAuditMessagesPage, DmAuditQuery } from "./dm-audit.ts";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { homedir } from "node:os";
 import type { Config } from "./config.ts";
 import { ConversationCoordinator } from "./conversation-coordinator.ts";
@@ -96,16 +96,40 @@ function defaultBackend(config: Config): RuntimeBackend {
   return new QueuedAgentBackend(BACKENDS[config.agentBackend].create(config), config.queueLimits);
 }
 
-export function scheduleStorePath(
+function isInsideDirectory(filePath: string, directoryPath: string): boolean {
+  const rel = relative(resolve(directoryPath), resolve(filePath));
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+/**
+ * Resolves the directory for durable service state files.
+ * XDG_RUNTIME_DIR is often tmpfs on Linux; keep durable state outside it across reboots.
+ */
+export function resolveStateDir(
   socketPath: string,
   environment: NodeJS.ProcessEnv = process.env,
-  platform = process.platform,
+  platform: NodeJS.Platform = process.platform,
 ): string {
-  // XDG_RUNTIME_DIR is often tmpfs; keep schedules outside it across reboots.
   const runtimeDir = environment.XDG_RUNTIME_DIR?.trim();
-  return platform !== "darwin" && runtimeDir && socketPath === join(runtimeDir, "control.sock")
-    ? join(homedir(), ".local", "state", "slack-desk-bot", "schedules.json")
-    : join(dirname(socketPath), "schedules.json");
+  return platform !== "darwin" && runtimeDir && isInsideDirectory(socketPath, runtimeDir)
+    ? join(homedir(), ".local", "state", "slack-desk-bot")
+    : dirname(socketPath);
+}
+
+export function resolveServiceStatePaths(
+  socketPath: string,
+  environment: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+) {
+  const stateDir = resolveStateDir(socketPath, environment, platform);
+  return {
+    abuseStatePath: join(stateDir, "abuse-state.json"),
+    schedulesPath: join(stateDir, "schedules.json"),
+    automationsPath: join(stateDir, "automations.json"),
+    denialStatePath: join(stateDir, "slack-denials.json"),
+    threadReplyStatePath: join(stateDir, "slack-thread-replies.json"),
+    catchUpStatePath: join(stateDir, "slack-catch-up.json"),
+  };
 }
 
 export async function startApplication(
@@ -130,26 +154,31 @@ export async function startApplication(
     github: dependencies.githubReady ?? checkGithubReadiness,
   });
 
+  const statePaths = resolveServiceStatePaths(config.socketPath);
   const abuse = new AbuseGate({
     operatorUserIds: config.operatorUserIds,
     budgets: config.turnBudgets,
-    statePath: join(dirname(config.socketPath), "abuse-state.json"),
+    statePath: statePaths.abuseStatePath,
     log,
   });
   const health = new HealthState();
   const backend = (dependencies.createBackend ?? defaultBackend)(config);
   const agent = new ConversationCoordinator(backend);
   let slack: SlackLifecycle;
-  const schedulePath = scheduleStorePath(config.socketPath);
-  const schedules = new ScheduleService(schedulePath, (message, creatorId) => {
-    if (!slack.sendDirectMessage) throw new Error("Direct messages are unavailable");
-    return slack.sendDirectMessage(message, creatorId);
-  });
+  const schedules = new ScheduleService(
+    statePaths.schedulesPath,
+    (message, creatorId) => {
+      if (!slack.sendDirectMessage) throw new Error("Direct messages are unavailable");
+      return slack.sendDirectMessage(message, creatorId);
+    },
+    Date.now,
+    log,
+  );
   const linearConfigured = Boolean(config.mcp?.config.servers.linear?.allowedTools.get_issue);
   const automations =
     linearConfigured || config.github
       ? new AutomationService(
-          schedulePath.replace(/schedules\.json$/, "automations.json"),
+          statePaths.automationsPath,
           {
             ...(linearConfigured
               ? { "linear-issue": linearIssueSource(new McpContextProvider(config.mcp!.config)) }
@@ -166,6 +195,7 @@ export async function startApplication(
           },
           Date.now,
           (creatorId) => config.allowedUserIds.has(creatorId),
+          log,
         )
       : undefined;
   slack = (
@@ -182,9 +212,9 @@ export async function startApplication(
         agent,
         health,
         operatorLog: log,
-        denialStatePath: join(dirname(config.socketPath), "slack-denials.json"),
-        threadReplyStatePath: join(dirname(config.socketPath), "slack-thread-replies.json"),
-        catchUp: { statePath: join(dirname(config.socketPath), "slack-catch-up.json") },
+        denialStatePath: statePaths.denialStatePath,
+        threadReplyStatePath: statePaths.threadReplyStatePath,
+        catchUp: { statePath: statePaths.catchUpStatePath },
       }))
   )({ config, agent, health, schedules, automations, abuse });
   let directory:

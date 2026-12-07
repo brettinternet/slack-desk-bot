@@ -1,10 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
-import { dirname } from "node:path";
 import type { DirectMessage } from "./agent.ts";
 import { MAX_DIRECT_MESSAGE_CHARACTERS } from "./direct-message-tool.ts";
-import { quarantineFile, writeJsonAtomic } from "./json-file.ts";
-import { writeStructuredLog } from "./log.ts";
+import { JsonStateStore } from "./json-file.ts";
+import { type LogWriter, writeStructuredLog } from "./log.ts";
 
 export type Recurrence = { time: string; timezone: string; weekdays?: number[] };
 export interface Schedule {
@@ -133,39 +131,39 @@ function validSchedule(value: unknown): value is Schedule {
 
 export class ScheduleService {
   private readonly items = new Map<string, Schedule>();
+  private readonly store: JsonStateStore<{ version: 1; schedules: Schedule[] }>;
   private timer?: ReturnType<typeof setTimeout>;
   private running?: Promise<void>;
   private retryNotBefore = 0;
   private stopped = true;
   constructor(
-    private readonly path: string,
+    path: string,
     private readonly send: (message: DirectMessage, creatorId?: string) => Promise<unknown>,
     private readonly now: () => number = Date.now,
+    private readonly log: LogWriter = writeStructuredLog,
   ) {
-    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    if (!existsSync(path)) return;
-    try {
-      const file: unknown = JSON.parse(readFileSync(path, "utf8"));
-      if (
-        !file ||
-        typeof file !== "object" ||
-        (file as { version?: unknown }).version !== 1 ||
-        !Array.isArray((file as { schedules?: unknown }).schedules) ||
-        !(file as { schedules: unknown[] }).schedules.every(validSchedule)
-      )
-        throw new Error("Invalid schedule store");
-      for (const item of (file as { schedules: Schedule[] }).schedules)
-        this.items.set(item.id, item);
-    } catch {
-      // Preserve unreadable state for operator recovery rather than silently overwriting it.
-      const movedTo = quarantineFile(path);
-      writeStructuredLog({
-        event: "operator_error",
-        component: "schedules",
-        message: "Schedule store unreadable; moved aside",
-        error_type: "CorruptScheduleStore",
-        moved_to: movedTo,
-      });
+    this.store = new JsonStateStore<{ version: 1; schedules: Schedule[] }>({
+      path,
+      onCorrupt: "quarantine",
+      component: "schedules",
+      errorType: "CorruptScheduleStore",
+      corruptMessage: "Schedule store unreadable; moved aside",
+      log: this.log,
+      parse: (raw) => {
+        if (
+          !raw ||
+          typeof raw !== "object" ||
+          (raw as { version?: unknown }).version !== 1 ||
+          !Array.isArray((raw as { schedules?: unknown }).schedules) ||
+          !(raw as { schedules: unknown[] }).schedules.every(validSchedule)
+        )
+          throw new Error("Invalid schedule store");
+        return raw as { version: 1; schedules: Schedule[] };
+      },
+    });
+    const stored = this.store.load();
+    if (stored) {
+      for (const item of stored.schedules) this.items.set(item.id, item);
     }
   }
 
@@ -288,7 +286,7 @@ export class ScheduleService {
   }
 
   private save(): void {
-    writeJsonAtomic(this.path, { version: 1, schedules: [...this.items.values()] });
+    this.store.save({ version: 1, schedules: [...this.items.values()] });
     this.retryNotBefore = 0;
   }
 
@@ -307,7 +305,7 @@ export class ScheduleService {
             .catch((error) => {
               // Never spin on a due slot that could not be committed to disk.
               this.retryNotBefore = this.now() + 60_000;
-              writeStructuredLog({
+              this.log({
                 event: "operator_error",
                 component: "schedules",
                 message: "Schedule dispatcher retrying after error",

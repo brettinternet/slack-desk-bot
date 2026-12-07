@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
 import type { TurnBudget, TurnBudgetReason } from "./agent.ts";
-import { writeJsonAtomic } from "./json-file.ts";
+import { JsonStateStore } from "./json-file.ts";
 import { type LogWriter, writeStructuredLog } from "./log.ts";
 
 /** Bounded reason codes; prompts and file contents are never recorded. */
@@ -99,6 +98,7 @@ const SLACK_USER_ID = /^[UW][A-Z0-9]{2,}$/;
 export class AbuseGate {
   private readonly now: () => number;
   private readonly log: LogWriter;
+  private readonly store: JsonStateStore<StoredAbuseState> | undefined;
   private readonly blocks = new Map<string, UserBlock>();
   private readonly grants = new Map<string, ElevatedGrant>();
   private readonly fingerprints = new Map<string, number>();
@@ -109,6 +109,38 @@ export class AbuseGate {
   constructor(private readonly options: AbuseGateOptions) {
     this.now = options.now ?? Date.now;
     this.log = options.log ?? writeStructuredLog;
+    this.store = options.statePath
+      ? new JsonStateStore<StoredAbuseState>({
+          path: options.statePath,
+          onCorrupt: "throw",
+          onReadError: (path) => new Error(`Abuse state is unreadable; repair or remove ${path}`),
+          parse: (raw) => {
+            const path = options.statePath!;
+            const stored = raw as StoredAbuseState | null;
+            if (
+              !stored ||
+              typeof stored !== "object" ||
+              stored.version !== 1 ||
+              !Array.isArray(stored.blocks) ||
+              !Array.isArray(stored.grants)
+            )
+              throw new Error(`Abuse state is invalid; repair or remove ${path}`);
+            for (const block of stored.blocks) {
+              if (
+                typeof block?.userId !== "string" ||
+                (block.kind !== "block" && block.kind !== "cooldown") ||
+                (block.until !== undefined && !Number.isFinite(block.until))
+              )
+                throw new Error(`Abuse state is invalid; repair or remove ${path}`);
+            }
+            for (const grant of stored.grants) {
+              if (typeof grant?.userId !== "string" || !Number.isFinite(grant.until))
+                throw new Error(`Abuse state is invalid; repair or remove ${path}`);
+            }
+            return stored;
+          },
+        })
+      : undefined;
     this.load();
   }
 
@@ -301,41 +333,24 @@ export class AbuseGate {
 
   /** Fails closed: an unreadable block list must not silently unblock users. */
   private load(): void {
-    const path = this.options.statePath;
-    if (!path || !existsSync(path)) return;
-    let stored: StoredAbuseState;
-    try {
-      stored = JSON.parse(readFileSync(path, "utf8")) as StoredAbuseState;
-    } catch {
-      throw new Error(`Abuse state is unreadable; repair or remove ${path}`);
-    }
-    if (stored?.version !== 1 || !Array.isArray(stored.blocks) || !Array.isArray(stored.grants))
-      throw new Error(`Abuse state is invalid; repair or remove ${path}`);
+    const stored = this.store?.load();
+    if (!stored) return;
     for (const block of stored.blocks) {
-      if (
-        typeof block?.userId !== "string" ||
-        (block.kind !== "block" && block.kind !== "cooldown") ||
-        (block.until !== undefined && !Number.isFinite(block.until))
-      )
-        throw new Error(`Abuse state is invalid; repair or remove ${path}`);
       this.blocks.set(block.userId, block);
     }
     for (const grant of stored.grants) {
-      if (typeof grant?.userId !== "string" || !Number.isFinite(grant.until))
-        throw new Error(`Abuse state is invalid; repair or remove ${path}`);
       this.grants.set(grant.userId, grant);
     }
   }
 
   private save(): void {
-    const path = this.options.statePath;
-    if (!path) return;
+    if (!this.store) return;
     const state: StoredAbuseState = {
       version: 1,
       blocks: [...this.blocks.values()],
       grants: [...this.grants.values()],
     };
-    writeJsonAtomic(path, state);
+    this.store.save(state);
   }
 }
 

@@ -287,8 +287,15 @@ export class SlackAgent {
   private stopping = false;
 
   constructor(private readonly options: SlackAgentOptions) {
-    this.denials = new EventDeduplicator({ statePath: options.denialStatePath });
-    this.threadReplies = new ThreadReplyStore(options.threadReplyStatePath);
+    this.denials = new EventDeduplicator({
+      statePath: options.denialStatePath,
+      log: options.operatorLog,
+    });
+    this.threadReplies = new ThreadReplyStore(
+      options.threadReplyStatePath,
+      undefined,
+      options.operatorLog,
+    );
     this.receiver = new SocketModeReceiver({ appToken: options.appToken });
     this.receiver.client.on("connecting", () => options.health?.setSlackConnection("connecting"));
     this.receiver.client.on("connected", () => options.health?.setSlackConnection("connected"));
@@ -440,7 +447,7 @@ export class SlackAgent {
     if (!config) return;
     const now = config.now ?? Date.now;
     try {
-      this.catchUpStore = new SlackCatchUpStore(config.statePath, now());
+      this.catchUpStore = new SlackCatchUpStore(config.statePath, now(), this.options.operatorLog);
     } catch (error) {
       this.reportCatchUpError("Unable to initialize Slack catch-up state", error);
       return;

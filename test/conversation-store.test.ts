@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConversationStore, isConversationStoreCorrupt } from "../src/conversation-store.ts";
+import type { StructuredLog } from "../src/log.ts";
 
 interface Mapping {
   sessionId: string;
@@ -53,12 +54,24 @@ describe("conversation store", () => {
         expect(isConversationStoreCorrupt(path)).toBe(true);
 
         const warnings: string[] = [];
-        const store = new ConversationStore<Mapping>(path, isValid, ({ movedTo }) =>
-          warnings.push(movedTo),
+        const logs: StructuredLog[] = [];
+        const store = new ConversationStore<Mapping>(
+          path,
+          isValid,
+          ({ movedTo }) => warnings.push(movedTo),
+          { component: "pi", log: (entry) => logs.push(entry) },
         );
         expect(store.load().size).toBe(0);
         expect(existsSync(path)).toBe(false);
         expect(warnings).toHaveLength(1);
+        expect(logs).toEqual([
+          expect.objectContaining({
+            event: "operator_error",
+            component: "pi",
+            error_type: "CorruptConversationStore",
+            moved_to: warnings[0],
+          }),
+        ]);
         expect(readdirSync(directory).some((name) => name.includes(".corrupt-"))).toBe(true);
 
         store.save(new Map([["C2:2", { sessionId: "s2", lastActiveAt: 9 }]]));

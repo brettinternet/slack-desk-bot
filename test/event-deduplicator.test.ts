@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventDeduplicator } from "../src/event-deduplicator.ts";
+import type { StructuredLog } from "../src/log.ts";
 
 describe("EventDeduplicator", () => {
   test("accepts new IDs and rejects a duplicate ID", () => {
@@ -61,6 +62,28 @@ describe("EventDeduplicator", () => {
 
       const restarted = new EventDeduplicator({ ttlMs: 1, statePath });
       expect(restarted.accept(["event:one"], now + 1)).toBe(true);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  test("quarantines corrupt persisted state and emits an operator_error log", () => {
+    const directory = mkdtempSync(join(tmpdir(), "slack-desk-deduplicator-"));
+    const statePath = join(directory, "state.json");
+    const logs: StructuredLog[] = [];
+    try {
+      writeFileSync(statePath, "{corrupt");
+      const events = new EventDeduplicator({ statePath, log: (entry) => logs.push(entry) });
+      expect(events.accept(["event:fresh"])).toBe(true);
+      expect(readdirSync(directory).some((name) => name.includes(".corrupt-"))).toBe(true);
+      expect(logs).toEqual([
+        expect.objectContaining({
+          event: "operator_error",
+          component: "slack",
+          error_type: "CorruptEventDeduplicatorStore",
+          moved_to: expect.stringContaining(".corrupt-"),
+        }),
+      ]);
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }

@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
-import { quarantineFile, writeJsonAtomic } from "./json-file.ts";
+import { JsonStateStore } from "./json-file.ts";
+import type { LogWriter, OperatorErrorLog } from "./log.ts";
 
 const STORE_VERSION = 1;
 
@@ -15,30 +16,45 @@ interface StoredFile<T> {
  * service restart-loop under launchd.
  */
 export class ConversationStore<T> {
+  private readonly store: JsonStateStore<StoredFile<T>>;
+
   constructor(
-    private readonly path: string,
+    path: string,
     private readonly isValid: (value: T) => boolean,
-    private readonly onCorrupt?: (details: {
-      path: string;
-      movedTo: string;
-      reason: string;
-    }) => void,
-  ) {}
+    onCorrupt?: (details: { path: string; movedTo: string; reason: string }) => void,
+    options: { component?: OperatorErrorLog["component"]; log?: LogWriter } = {},
+  ) {
+    this.store = new JsonStateStore<StoredFile<T>>({
+      path,
+      onCorrupt: "quarantine",
+      component: options.component ?? "slack",
+      errorType: "CorruptConversationStore",
+      corruptMessage: "Conversation store was unreadable; moved aside and started empty",
+      log: options.log,
+      onQuarantine: onCorrupt,
+      parse: (raw) => {
+        const stored = raw as StoredFile<T> | null;
+        if (
+          !stored ||
+          typeof stored !== "object" ||
+          stored.version !== STORE_VERSION ||
+          !stored.conversations ||
+          typeof stored.conversations !== "object" ||
+          Array.isArray(stored.conversations)
+        ) {
+          throw new Error(`unsupported store version ${String(stored?.version)}`);
+        }
+        return stored;
+      },
+    });
+  }
 
   load(): Map<string, T> {
     const mappings = new Map<string, T>();
-    if (!existsSync(this.path)) return mappings;
-    try {
-      const stored = JSON.parse(readFileSync(this.path, "utf8")) as StoredFile<T>;
-      if (stored.version !== STORE_VERSION || !stored.conversations) {
-        throw new Error(`unsupported store version ${String(stored.version)}`);
-      }
-      for (const [conversationId, mapping] of Object.entries(stored.conversations)) {
-        if (this.isValid(mapping)) mappings.set(conversationId, mapping);
-      }
-    } catch (error) {
-      this.quarantine(error instanceof Error ? error.message : "unreadable store");
-      return new Map<string, T>();
+    const stored = this.store.load();
+    if (!stored) return mappings;
+    for (const [conversationId, mapping] of Object.entries(stored.conversations)) {
+      if (this.isValid(mapping)) mappings.set(conversationId, mapping);
     }
     return mappings;
   }
@@ -48,17 +64,7 @@ export class ConversationStore<T> {
       version: STORE_VERSION,
       conversations: Object.fromEntries(mappings),
     };
-    writeJsonAtomic(this.path, contents);
-  }
-
-  private quarantine(reason: string): void {
-    let movedTo: string;
-    try {
-      movedTo = quarantineFile(this.path);
-    } catch {
-      return;
-    }
-    this.onCorrupt?.({ path: this.path, movedTo, reason });
+    this.store.save(contents);
   }
 }
 
@@ -66,8 +72,15 @@ export class ConversationStore<T> {
 export function isConversationStoreCorrupt(path: string): boolean {
   if (!existsSync(path)) return false;
   try {
-    const stored = JSON.parse(readFileSync(path, "utf8")) as StoredFile<unknown>;
-    return stored.version !== STORE_VERSION || !stored.conversations;
+    const stored = JSON.parse(readFileSync(path, "utf8")) as StoredFile<unknown> | null;
+    return (
+      !stored ||
+      typeof stored !== "object" ||
+      stored.version !== STORE_VERSION ||
+      !stored.conversations ||
+      typeof stored.conversations !== "object" ||
+      Array.isArray(stored.conversations)
+    );
   } catch {
     return true;
   }

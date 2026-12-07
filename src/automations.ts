@@ -1,8 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
-import { dirname } from "node:path";
-import { quarantineFile, writeJsonAtomic } from "./json-file.ts";
-import { writeStructuredLog } from "./log.ts";
+import { JsonStateStore } from "./json-file.ts";
+import { type LogWriter, writeStructuredLog } from "./log.ts";
 
 export interface Observation {
   fields: Record<string, string>;
@@ -62,13 +60,14 @@ function validAutomation(value: unknown): value is Automation {
 /** A bounded, deterministic poller. Sources and actions are supplied by trusted service code. */
 export class AutomationService {
   private readonly items = new Map<string, Automation>();
+  private readonly store: JsonStateStore<{ version: 1; automations: Automation[] }>;
   private timer?: ReturnType<typeof setTimeout>;
   private running?: Promise<void>;
   private stopped = true;
   private retryNotBefore = 0;
 
   constructor(
-    private readonly path: string,
+    path: string,
     private readonly sources: Record<string, AutomationSource>,
     private readonly send: (
       recipientId: string,
@@ -77,30 +76,30 @@ export class AutomationService {
     ) => Promise<unknown>,
     private readonly now: () => number = Date.now,
     private readonly canRun: (creatorId: string) => boolean = () => true,
+    private readonly log: LogWriter = writeStructuredLog,
   ) {
-    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    if (!existsSync(path)) return;
-    try {
-      const file: unknown = JSON.parse(readFileSync(path, "utf8"));
-      if (
-        !file ||
-        typeof file !== "object" ||
-        (file as { version?: unknown }).version !== 1 ||
-        !Array.isArray((file as { automations?: unknown }).automations) ||
-        !(file as { automations: unknown[] }).automations.every(validAutomation)
-      )
-        throw new Error("Invalid automation store");
-      for (const item of (file as { automations: Automation[] }).automations)
-        this.items.set(item.id, item);
-    } catch {
-      const movedTo = quarantineFile(path);
-      writeStructuredLog({
-        event: "operator_error",
-        component: "automations",
-        message: "Automation store unreadable; moved aside",
-        error_type: "CorruptAutomationStore",
-        moved_to: movedTo,
-      });
+    this.store = new JsonStateStore<{ version: 1; automations: Automation[] }>({
+      path,
+      onCorrupt: "quarantine",
+      component: "automations",
+      errorType: "CorruptAutomationStore",
+      corruptMessage: "Automation store unreadable; moved aside",
+      log: this.log,
+      parse: (raw) => {
+        if (
+          !raw ||
+          typeof raw !== "object" ||
+          (raw as { version?: unknown }).version !== 1 ||
+          !Array.isArray((raw as { automations?: unknown }).automations) ||
+          !(raw as { automations: unknown[] }).automations.every(validAutomation)
+        )
+          throw new Error("Invalid automation store");
+        return raw as { version: 1; automations: Automation[] };
+      },
+    });
+    const stored = this.store.load();
+    if (stored) {
+      for (const item of stored.automations) this.items.set(item.id, item);
     }
   }
 
@@ -212,7 +211,7 @@ export class AutomationService {
     return item;
   }
   private save(): void {
-    writeJsonAtomic(this.path, { version: 1, automations: [...this.items.values()] });
+    this.store.save({ version: 1, automations: [...this.items.values()] });
     this.retryNotBefore = 0;
   }
   private arm(): void {
@@ -229,7 +228,7 @@ export class AutomationService {
           this.running = this.dispatch()
             .catch((error) => {
               this.retryNotBefore = this.now() + 60_000;
-              writeStructuredLog({
+              this.log({
                 event: "operator_error",
                 component: "automations",
                 message: "Automation dispatcher failed",
@@ -293,7 +292,7 @@ export class AutomationService {
         if (this.items.get(item.id) !== item || this.items.get(item.id)?.status === "paused")
           continue;
         if (item.status === "completed") {
-          writeStructuredLog({
+          this.log({
             event: "operator_error",
             component: "automations",
             message: "Automation delivery failed",

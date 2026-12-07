@@ -1,5 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
-import { quarantineFile, writeJsonAtomic } from "./json-file.ts";
+import { JsonStateStore } from "./json-file.ts";
+import type { LogWriter } from "./log.ts";
 
 const REPLY_WINDOW_MS = 24 * 60 * 60 * 1_000;
 const MAX_PENDING_THREADS = 500;
@@ -9,35 +9,46 @@ interface PendingReply {
   expiresAt: number;
 }
 
+interface StoredThreadReplies {
+  pending: unknown[];
+  owners?: unknown[];
+}
+
 /** Persists the one respondent expected in each bot-owned thread. Expired turns are never accepted. */
 export class ThreadReplyStore {
   private readonly pending = new Map<string, PendingReply>();
   private readonly owners = new Map<string, PendingReply>();
+  private readonly store: JsonStateStore<StoredThreadReplies> | undefined;
 
   constructor(
-    private readonly path?: string,
+    path?: string,
     private readonly now: () => number = Date.now,
+    log?: LogWriter,
   ) {
-    if (!path || !existsSync(path)) return;
-    try {
-      const stored: unknown = JSON.parse(readFileSync(path, "utf8"));
-      if (
-        !stored ||
-        typeof stored !== "object" ||
-        !Array.isArray((stored as { pending?: unknown }).pending)
-      ) {
-        throw new Error("Invalid pending thread replies");
-      }
-      const state = stored as { pending: unknown[]; owners?: unknown[] };
-      this.loadEntries(state.pending, this.pending);
-      this.loadEntries(state.owners ?? [], this.owners);
-    } catch {
-      try {
-        quarantineFile(path);
-      } catch {}
-      this.pending.clear();
-      this.owners.clear();
-    }
+    this.store = path
+      ? new JsonStateStore<StoredThreadReplies>({
+          path,
+          onCorrupt: "quarantine",
+          component: "slack",
+          errorType: "CorruptThreadReplyStore",
+          corruptMessage: "Thread reply store unreadable; moved aside",
+          log,
+          parse: (raw) => {
+            if (
+              !raw ||
+              typeof raw !== "object" ||
+              !Array.isArray((raw as { pending?: unknown }).pending)
+            ) {
+              throw new Error("Invalid pending thread replies");
+            }
+            return raw as StoredThreadReplies;
+          },
+        })
+      : undefined;
+    const state = this.store?.load();
+    if (!state) return;
+    this.loadEntries(state.pending, this.pending);
+    this.loadEntries(state.owners ?? [], this.owners);
   }
 
   private loadEntries(entries: unknown[], target: Map<string, PendingReply>): void {
@@ -100,9 +111,9 @@ export class ThreadReplyStore {
   }
 
   private save(): void {
-    if (!this.path) return;
+    if (!this.store) return;
     try {
-      writeJsonAtomic(this.path, { pending: [...this.pending], owners: [...this.owners] });
+      this.store.save({ pending: [...this.pending], owners: [...this.owners] });
     } catch {
       // Keep routing in memory if the state directory temporarily becomes unavailable.
     }

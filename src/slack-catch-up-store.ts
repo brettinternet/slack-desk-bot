@@ -1,5 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
-import { quarantineFile, writeJsonAtomic } from "./json-file.ts";
+import { JsonStateStore } from "./json-file.ts";
+import type { LogWriter } from "./log.ts";
 
 const STORE_VERSION = 1;
 const MAX_PROCESSED_MESSAGES = 500;
@@ -11,12 +11,37 @@ interface StoredCatchUpState {
 }
 
 export class SlackCatchUpStore {
+  private readonly store: JsonStateStore<StoredCatchUpState>;
   private state: StoredCatchUpState;
 
-  constructor(
-    private readonly path: string,
-    now: number,
-  ) {
+  constructor(path: string, now: number, log?: LogWriter) {
+    this.store = new JsonStateStore<StoredCatchUpState>({
+      path,
+      onCorrupt: "quarantine",
+      component: "slack",
+      errorType: "CorruptCatchUpStore",
+      corruptMessage: "Slack catch-up store unreadable; moved aside",
+      log,
+      parse: (raw) => {
+        const stored = raw as StoredCatchUpState | null;
+        if (
+          !stored ||
+          typeof stored !== "object" ||
+          stored.version !== STORE_VERSION ||
+          !Number.isFinite(stored.lastReconciledAt) ||
+          !Array.isArray(stored.processedMessages)
+        ) {
+          throw new Error("invalid catch-up state");
+        }
+        return {
+          version: STORE_VERSION,
+          lastReconciledAt: stored.lastReconciledAt,
+          processedMessages: stored.processedMessages.filter(
+            (message) => typeof message?.key === "string" && Number.isFinite(message.processedAt),
+          ),
+        };
+      },
+    });
     this.state = this.load(now);
   }
 
@@ -48,48 +73,19 @@ export class SlackCatchUpStore {
   }
 
   private load(now: number): StoredCatchUpState {
-    if (!existsSync(this.path)) {
-      const initial: StoredCatchUpState = {
-        version: STORE_VERSION,
-        lastReconciledAt: now,
-        processedMessages: [],
-      };
-      this.state = initial;
-      this.save();
-      return initial;
-    }
-    try {
-      const stored = JSON.parse(readFileSync(this.path, "utf8")) as StoredCatchUpState;
-      if (
-        stored.version !== STORE_VERSION ||
-        !Number.isFinite(stored.lastReconciledAt) ||
-        !Array.isArray(stored.processedMessages)
-      ) {
-        throw new Error("invalid catch-up state");
-      }
-      return {
-        version: STORE_VERSION,
-        lastReconciledAt: stored.lastReconciledAt,
-        processedMessages: stored.processedMessages.filter(
-          (message) => typeof message?.key === "string" && Number.isFinite(message.processedAt),
-        ),
-      };
-    } catch {
-      try {
-        quarantineFile(this.path);
-      } catch {}
-      const initial: StoredCatchUpState = {
-        version: STORE_VERSION,
-        lastReconciledAt: now,
-        processedMessages: [],
-      };
-      this.state = initial;
-      this.save();
-      return initial;
-    }
+    const stored = this.store.load();
+    if (stored) return stored;
+    const initial: StoredCatchUpState = {
+      version: STORE_VERSION,
+      lastReconciledAt: now,
+      processedMessages: [],
+    };
+    this.state = initial;
+    this.save();
+    return initial;
   }
 
   private save(): void {
-    writeJsonAtomic(this.path, this.state);
+    this.store.save(this.state);
   }
 }
