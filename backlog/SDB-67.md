@@ -1,11 +1,11 @@
 ---
 id: SDB-67
 title: Preinstall ripgrep and fd in the Docker image and clean up container config
-status: todo
+status: in-progress
 priority: medium
 labels: [performance, ops]
 created: 2026-12-07T17:22:05Z
-updated: 2026-12-07T17:22:05Z
+updated: 2026-12-07T17:30:53Z
 ---
 
 The container image in `Dockerfile` installs `ca-certificates`, `git`, and `gh`, but omits `ripgrep` (`rg`) and `fd-find` (`fd`). On the first Pi `grep` or `find` tool call inside a container, Pi's `ensureTool()` downloads `rg`/`fd` binaries from GitHub Releases at runtime into `/config/pi-agent/bin`, adding cold-start latency, mutating the mounted config volume, and failing in restricted-egress environments.
