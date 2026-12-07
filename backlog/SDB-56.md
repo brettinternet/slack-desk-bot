@@ -1,0 +1,33 @@
+---
+id: SDB-56
+title: Harden Seatbelt confinement for Codex and Claude backends
+status: in-progress
+priority: urgent
+labels: [security, sandbox]
+created: 2026-12-07T17:16:40Z
+updated: 2026-12-07T17:22:15Z
+---
+
+Codex and Claude backends currently rely on `src/seatbelt.ts` as their host isolation boundary, but four defects undermine confinement:
+
+1. **Self-modifiable policy and store files**: `sandbox.sb`, `settings.json`, and `conversations.json` are written once in the backend constructors (`src/claude-backend.ts`, `src/codex-backend.ts`) inside `this.home`, while Seatbelt grants `(allow file-write* (subpath home))`. Because `CLAUDE_CONFIG_DIR`/`CODEX_HOME`/`HOME` expose `this.home` to the child, a write to `sandbox.sb` or `settings.json` (e.g. Claude in `read-write` mode or a compromised CLI/tool) persists across turns and achieves full sandbox escape on the next spawn.
+2. **Local control socket & IPC escalation**: `(allow network*)` permits `AF_UNIX` `connect()` (which Seatbelt gates on `network-outbound`, not `file-read-data`). Because `control.sock` sits at a predictable path under the same UID and `LocalControlServer` trusts any same-UID peer as `local-operator`, a sandboxed CLI can connect to `control.sock` to DM anyone as the bot, run prompts in other sessions, leave channels, modify schedules, or unblock/grant itself budgets. Broad `(allow network*)`, `(allow mach-lookup)`, and `(allow process*)` also expose localhost services, Docker/SSH sockets, launchd/Keychain Mach services, and host process signaling.
+3. **Fragile `executableRoot` read allowance**: `src/seatbelt.ts` computes `dirname(dirname(realpathSync(options.executable)))` and excludes it from `confidentialRoots`. If `codex` or `claude` is installed directly in `~/bin/codex`, `executableRoot` resolves to `$HOME`, punching a hole straight through home-directory read isolation.
+4. **Case-sensitive deny patterns on APFS**: `isSensitiveRelativePath` lowercases segments, but `sensitiveSeatbeltRegex` and `claudeSensitiveReadPermissions` in `src/sensitive-paths.ts` emit lowercase-only patterns, allowing mixed/uppercase filenames on disk or newly created `.ENV` / `Foo.KEY` files in `read-write` mode to bypass denies.
+
+Affected files: `src/seatbelt.ts`, `src/sensitive-paths.ts`, `src/claude-backend.ts`, `src/codex-backend.ts`, `src/doctor.ts`, `test/seatbelt.test.ts`, `test/sensitive-paths.test.ts`, `test/claude-backend.test.ts`, `test/codex-backend.test.ts`.
+
+Scope:
+
+- Move `sandbox.sb`, `settings.json`, and `conversations.json` into a service-owned directory outside `this.home` (not writable by the sandboxed CLI), and regenerate/verify policy files before each spawn rather than once at startup.
+- Deny `network-outbound` to Unix domain sockets outside explicitly required Claude runtime socket paths (specifically blocking `control.sock` and general user sockets); restrict localhost/LAN egress and tighten `mach-lookup`/`process*` to the minimal set Codex and Claude require without breaking real CLI execution.
+- Restrict `executableRoot` to the resolved binary or validated install root and fail closed if it would broaden to `$HOME`, `/Users`, or `/`.
+- Make `sensitiveSeatbeltRegex` and `claudeSensitiveReadPermissions` match case-insensitively across all sensitive rules.
+
+## Acceptance criteria
+
+- [ ] sandbox.sb, settings.json, and conversations.json live outside the sandbox-writable backend home (or are write-denied in Seatbelt) and policy files are regenerated/verified before each run.
+- [ ] macOS Seatbelt tests prove a sandboxed process cannot overwrite its own profile/settings and cannot connect() to a same-UID Unix socket such as control.sock.
+- [ ] seatbeltProfile rejects or narrows executable paths whose derived install root would open $HOME, /Users, or /, verified by unit tests.
+- [ ] macOS Seatbelt and sensitive-path tests prove mixed/uppercase sensitive files (existing and newly created, e.g. .ENV, Server.KEY, Auth.json) are blocked for read and write.
+- [ ] Real Codex/Claude --version readiness checks and task check + task test continue to pass on macOS.
