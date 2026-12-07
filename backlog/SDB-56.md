@@ -1,11 +1,11 @@
 ---
 id: SDB-56
 title: Harden Seatbelt confinement for Codex and Claude backends
-status: in-progress
+status: done
 priority: urgent
 labels: [security, sandbox]
 created: 2026-12-07T17:16:40Z
-updated: 2026-12-07T17:22:15Z
+updated: 2026-12-07T17:43:50Z
 ---
 
 Codex and Claude backends currently rely on `src/seatbelt.ts` as their host isolation boundary, but four defects undermine confinement:
@@ -26,8 +26,13 @@ Scope:
 
 ## Acceptance criteria
 
-- [ ] sandbox.sb, settings.json, and conversations.json live outside the sandbox-writable backend home (or are write-denied in Seatbelt) and policy files are regenerated/verified before each run.
-- [ ] macOS Seatbelt tests prove a sandboxed process cannot overwrite its own profile/settings and cannot connect() to a same-UID Unix socket such as control.sock.
-- [ ] seatbeltProfile rejects or narrows executable paths whose derived install root would open $HOME, /Users, or /, verified by unit tests.
-- [ ] macOS Seatbelt and sensitive-path tests prove mixed/uppercase sensitive files (existing and newly created, e.g. .ENV, Server.KEY, Auth.json) are blocked for read and write.
-- [ ] Real Codex/Claude --version readiness checks and task check + task test continue to pass on macOS.
+- [x] sandbox.sb, settings.json, and conversations.json live outside the sandbox-writable backend home (or are write-denied in Seatbelt) and policy files are regenerated/verified before each run.
+      Evidence: Moved sandbox.sb, settings.json, and conversations.json to service-owned backendServiceDir(home) outside sandbox-writable home; preparePolicyFiles() atomically regenerates and verifies policy files before every run. Verified by test/claude-backend.test.ts, test/codex-backend.test.ts, and test/doctor.test.ts (commit 449f004).
+- [x] macOS Seatbelt tests prove a sandboxed process cannot overwrite its own profile/settings and cannot connect() to a same-UID Unix socket such as control.sock.
+      Evidence: Real macOS sandbox-exec tests in test/seatbelt.test.ts prove sandboxed processes cannot overwrite sandbox.sb, settings.json, or conversations.json (while settings.json remains readable), cannot connect() to same-UID control.sock or 127.0.0.1, and can connect to explicit extraUnixSocketPaths (commit 449f004).
+- [x] seatbeltProfile rejects or narrows executable paths whose derived install root would open $HOME, /Users, or /, verified by unit tests.
+      Evidence: seatbeltProfile narrows executable paths whose derived install root would equal or enclose /Users/brett, /Users, /, dirname(workspace), or /private/tmp to (literal <resolved>) and rejects non-file executables; verified by unit and macOS sandbox-exec tests in test/seatbelt.test.ts (commit 449f004).
+- [x] macOS Seatbelt and sensitive-path tests prove mixed/uppercase sensitive files (existing and newly created, e.g. .ENV, Server.KEY, Auth.json) are blocked for read and write.
+      Evidence: sensitiveSeatbeltRegex/sensitiveSeatbeltRegexes and claudeSensitiveReadPermissions match case-insensitively via [aA] character classes; verified by test/sensitive-paths.test.ts and real macOS sandbox-exec read/write/create tests for .ENV, Server.KEY, Auth.json, .ENV.LOCAL, Fresh.KEY, and nested/AUTH.JSON in test/seatbelt.test.ts (commit 449f004).
+- [x] Real Codex/Claude --version readiness checks and task check + task test continue to pass on macOS.
+      Evidence: Real macOS sandbox-exec codex --version and claude --version tests pass under codexSandboxProfile/claudeSandboxProfile; task check and task test pass (406/406 tests, 0 failures) on macOS (commit 449f004).

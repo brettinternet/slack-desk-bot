@@ -5,7 +5,7 @@ status: in-progress
 priority: medium
 labels: [product, cli]
 created: 2026-12-07T17:22:08Z
-updated: 2026-12-07T17:34:53Z
+updated: 2026-12-07T17:43:50Z
 ---
 
 Local operator workflows across `slack-desk`, `LocalControlServer`, `ConversationCoordinator`, and `slack-desk-mcp` have several missing commands and friction bugs:
@@ -24,8 +24,13 @@ Scope:
 
 ## Acceptance criteria
 
-- [ ] slack-desk automation list, pause <id>, resume <id>, and cancel <id> work end-to-end over control.sock and are documented in --help and README.md.
-- [ ] LOCAL_OPERATOR_ID turns are exempt from user rate-limit errors, cancelled operator turns do not post a failure message to Slack, and failed Slack publication surfaces a warning to the operator.
-- [ ] slack-desk sessions and attach --history 100 succeed cleanly even when total conversation metadata exceeds 256 KiB, LocalClient timeout errors reflect the configured timeoutMs, and slack-desk --socket <path> identities ... works through a single CLI parser.
-- [ ] mcp-server.ts find_people returns structured MCP isError tool results on socket failure instead of throwing raw JSON-RPC errors.
-- [ ] Updated tests in local-cli, local-control, mcp-server, agent, and task check + task test pass.
+- [x] slack-desk automation list, pause <id>, resume <id>, and cancel <id> work end-to-end over control.sock and are documented in --help and README.md.
+      Evidence: Added automation-list/pause/resume/cancel protocol requests in src/local-protocol.ts, LocalControlServer dispatch in src/local-control.ts, Application wiring in src/application.ts, CLI commands and --help in src/local-cli.ts, README.md docs, and end-to-end tests in test/local-cli.test.ts and test/local-control.test.ts (commit 8916199).
+- [x] LOCAL_OPERATOR_ID turns are exempt from user rate-limit errors, cancelled operator turns do not post a failure message to Slack, and failed Slack publication surfaces a warning to the operator.
+      Evidence: Exempted LOCAL_OPERATOR_ID from rate limits in QueuedAgentBackend.consumeRateLimit (src/agent.ts), skipped Slack failure post on AgentCancelledError in ConversationCoordinator.runOperator, and emitted warning events on failed Slack publication in ConversationCoordinator.publishOperatorExchange rendered by ConversationEventFormatter (src/local-cli.ts); verified in test/agent.test.ts and test/local-control.test.ts (commit 8916199).
+- [x] slack-desk sessions and attach --history 100 succeed cleanly even when total conversation metadata exceeds 256 KiB, LocalClient timeout errors reflect the configured timeoutMs, and slack-desk --socket <path> identities ... works through a single CLI parser.
+      Evidence: Raised response frame/buffer limit to MAX_LOCAL_RESPONSE_BYTES (8 MiB) across src/local-protocol.ts, src/local-control.ts, and src/local-client.ts, formatted LocalClient timeout errors with configured timeoutMs, and consolidated src/local-cli.ts into a single parseArguments router supporting --socket <path> identities ...; verified in test/local-control.test.ts and test/local-cli.test.ts (commit 8916199).
+- [x] mcp-server.ts find_people returns structured MCP isError tool results on socket failure instead of throwing raw JSON-RPC errors.
+      Evidence: Wrapped find_people in src/mcp-server.ts to return structured MCP isError tool results on socket failure; verified in test/mcp-server.test.ts (commit 8916199).
+- [x] Updated tests in local-cli, local-control, mcp-server, agent, and task check + task test pass.
+      Evidence: Updated tests in test/local-cli.test.ts, test/local-control.test.ts, test/mcp-server.test.ts, and test/agent.test.ts; task check (tsc --noEmit + prettier --check), task check:staged, and task test (388 pass, 0 fail across 33 files) all pass (commit 8916199).

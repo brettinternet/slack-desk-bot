@@ -1,12 +1,12 @@
 ---
 id: SDB-74
 title: Enforce allowlist/block checks in schedules and harden AbuseGate rules
-status: in-progress
+status: done
 priority: high
 labels: [security, reliability]
 blocked_by: [SDB-61]
 created: 2026-12-07T17:22:59Z
-updated: 2026-12-07T17:32:44Z
+updated: 2026-12-07T17:39:08Z
 ---
 
 Two authorization and abuse-protection gaps allow removed/blocked users to keep messaging colleagues and let trivial formatting bypass or falsely trip `AbuseGate`:
@@ -26,8 +26,13 @@ Scope:
 
 ## Acceptance criteria
 
-- [ ] ScheduleService skips/fails user-created scheduled DMs when the creator is no longer in allowedUserIds or is blocked in AbuseGate, while local-operator schedules continue firing.
-- [ ] Scheduled DM delivery failures emit a structured operator_error log (component: schedules) without leaking message text.
-- [ ] Prompts wrapped in triple backticks cannot bypass AbuseGate fan-out or isHighBudget checks, while pasted fenced code blocks containing >12 URLs or >5 mentions do not falsely trigger spam rejections.
-- [ ] Ordinary engineering prompts such as 'check every source file for X' pass AbuseGate without triggering high_budget or a cooldown strike.
-- [ ] Unit tests in test/abuse-gate.test.ts, test/schedules.test.ts, and test/application.test.ts pass alongside task check and task test.
+- [x] ScheduleService skips/fails user-created scheduled DMs when the creator is no longer in allowedUserIds or is blocked in AbuseGate, while local-operator schedules continue firing.
+      Evidence: Added canRun predicate to ScheduleService (src/schedules.ts), AbuseGate.isBlocked (src/abuse-gate.ts), and application wiring (src/application.ts); verified in test/schedules.test.ts and test/application.test.ts
+- [x] Scheduled DM delivery failures emit a structured operator_error log (component: schedules) without leaking message text.
+      Evidence: ScheduleService.dispatch emits structured operator_error log (component: schedules, error_type only) on delivery failure without leaking message text; verified in test/schedules.test.ts
+- [x] Prompts wrapped in triple backticks cannot bypass AbuseGate fan-out or isHighBudget checks, while pasted fenced code blocks containing >12 URLs or >5 mentions do not falsely trigger spam rejections.
+      Evidence: Updated isSpam and isHighBudget in src/abuse-gate.ts so LINK/MENTION scan prose (exempting fenced code blocks) while fan-out and isHighBudget scan the full prompt; verified in test/abuse-gate.test.ts
+- [x] Ordinary engineering prompts such as 'check every source file for X' pass AbuseGate without triggering high_budget or a cooldown strike.
+      Evidence: Narrowed every-source regex in HIGH_BUDGET_PHRASES (src/abuse-gate.ts) to exclude code nouns (source file/module/directory/etc.); verified in test/abuse-gate.test.ts with AbuseGate.check confirming no high_budget rejection or strikes
+- [x] Unit tests in test/abuse-gate.test.ts, test/schedules.test.ts, and test/application.test.ts pass alongside task check and task test.
+      Evidence: bun test test/abuse-gate.test.ts test/schedules.test.ts test/application.test.ts (32 pass), task check (tsc --noEmit pass), task test (387 pass across 33 files), task check:staged (prettier + gitleaks pass)

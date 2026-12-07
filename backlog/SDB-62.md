@@ -1,11 +1,11 @@
 ---
 id: SDB-62
 title: Cache GitHub PR reads, eliminate redundant gh subprocesses, and fix proxy/redirect parsing
-status: in-progress
+status: done
 priority: high
 labels: [performance, reliability, github]
 created: 2026-12-07T17:20:35Z
-updated: 2026-12-07T17:22:18Z
+updated: 2026-12-07T17:30:29Z
 ---
 
 GitHub PR reviews and watches have three high-impact efficiency, reliability, and capability defects:
@@ -25,8 +25,13 @@ Scope:
 
 ## Acceptance criteria
 
-- [ ] Paging through a multi-page PR diff (action=diff with offset) or file (action=file with startLine) for the same headSha fetches the underlying GitHub diff/file once and serves subsequent pages from a bounded LRU cache.
-- [ ] github-automation-source PR watches execute one gh api call per poll instead of two while still enforcing assertOrganizationRepository on base.repo.
-- [ ] parseIncludedResponse() correctly parses responses preceded by HTTPS proxy 'HTTP/1.1 200 Connection established' or 1xx/redirect header blocks, verified by unit tests.
-- [ ] github_pr supports listing PR commits and retrieving bounded check-run annotations for failing checks, with input validation and completeness metadata.
-- [ ] test/github-pr-tool.test.ts, test/github-automations.test.ts, task check, and task test pass.
+- [x] Paging through a multi-page PR diff (action=diff with offset) or file (action=file with startLine) for the same headSha fetches the underlying GitHub diff/file once and serves subsequent pages from a bounded LRU cache.
+      Evidence: Added BoundedLruCache (16MB/32 entries) in src/github-pr-tool.ts keyed by (repo, number, baseSha, headSha) for diffs and (repo, ref, path) for files; verified in test/github-pr-tool.test.ts that multi-page diff/file reads fetch once, skip assertUnchanged on diff cache hit, enforce expectedHeadSha, and evict LRU entries.
+- [x] github-automation-source PR watches execute one gh api call per poll instead of two while still enforcing assertOrganizationRepository on base.repo.
+      Evidence: Updated src/github-automation-source.ts so PR watches fetch repos/{owner}/{repo}/pulls/{number} in a single call and enforce assertOrganizationRepository(object(value.base).repo, fullName); verified in test/github-automations.test.ts.
+- [x] parseIncludedResponse() correctly parses responses preceded by HTTPS proxy 'HTTP/1.1 200 Connection established' or 1xx/redirect header blocks, verified by unit tests.
+      Evidence: Updated and exported parseIncludedResponse() in src/github-client.ts to skip HTTPS proxy 200 Connection established, 1xx, and 3xx preamble blocks without stripping HTTP-like bodies; verified by unit tests in test/github-automations.test.ts.
+- [x] github_pr supports listing PR commits and retrieving bounded check-run annotations for failing checks, with input validation and completeness metadata.
+      Evidence: Added action=commits and bounded failing check-run annotations (inline summaries in action=checks plus paginated checkRunId reads) with input validation and completeness metadata in src/github-pr-tool.ts; verified in test/github-pr-tool.test.ts.
+- [x] test/github-pr-tool.test.ts, test/github-automations.test.ts, task check, and task test pass.
+      Evidence: Verified bun test test/github-pr-tool.test.ts test/github-automations.test.ts (20 pass), task check (tsc + prettier), task check:staged, and task test (375 pass across 32 files) on commit bd3024d058daeb501ad62cbd8a67e87b65f94594.

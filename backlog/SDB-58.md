@@ -1,11 +1,11 @@
 ---
 id: SDB-58
 title: Remove untrusted workspace auto-discovery for MCP config
-status: in-progress
+status: done
 priority: urgent
 labels: [security, mcp]
 created: 2026-12-07T17:20:14Z
-updated: 2026-12-07T17:22:16Z
+updated: 2026-12-07T17:28:50Z
 ---
 
 `pi-backend.ts` explicitly marks the repository workspace as untrusted (`projectTrusted: false`) and blocks `.pi/` extensions, settings, and prompts. However, `loadMcpConfig()` in `src/mcp-context.ts` still auto-discovers `$SLACK_AGENT_CWD/.slack-desk-bot/mcp.json` ahead of `~/.config/slack-desk-bot/mcp.json` whenever `SLACK_AGENT_MCP_CONFIG_FILE` is unset.
@@ -22,7 +22,11 @@ Scope:
 
 ## Acceptance criteria
 
-- [ ] loadMcpConfig() ignores .slack-desk-bot/mcp.json inside SLACK_AGENT_CWD and rejects any SLACK_AGENT_MCP_CONFIG_FILE path that resolves inside SLACK_AGENT_CWD.
-- [ ] MCP token files containing newlines/control characters or exceeding a reasonable byte limit fail validation before making outbound HTTP requests.
-- [ ] README.md, docs/mcp-linear.md, and .env.example reflect only SLACK_AGENT_MCP_CONFIG_FILE and ~/.config/slack-desk-bot/mcp.json.
-- [ ] Unit tests in test/mcp-context.test.ts and test/config.test.ts verify untrusted workspace mcp.json is never loaded, and task check + task test pass.
+- [x] loadMcpConfig() ignores .slack-desk-bot/mcp.json inside SLACK_AGENT_CWD and rejects any SLACK_AGENT_MCP_CONFIG_FILE path that resolves inside SLACK_AGENT_CWD.
+      Evidence: Commit 24cb3bf6baf646bda6860fc6a0b01389a0ad2481: removed workspace .slack-desk-bot/mcp.json auto-discovery in src/mcp-context.ts and enforced isInside(workspace, path) with realpathSync on all configured/global MCP config paths; verified in test/mcp-context.test.ts and test/config.test.ts.
+- [x] MCP token files containing newlines/control characters or exceeding a reasonable byte limit fail validation before making outbound HTTP requests.
+      Evidence: Commit 24cb3bf6baf646bda6860fc6a0b01389a0ad2481: added readMcpToken() in src/mcp-context.ts enforcing MAX_MCP_TOKEN_FILE_BYTES (8192) and rejecting embedded newlines/control characters in both validateTokenFile() and defaultConnect() before outbound HTTP requests; verified against a live loopback server (0 requests) in test/mcp-context.test.ts.
+- [x] README.md, docs/mcp-linear.md, and .env.example reflect only SLACK_AGENT_MCP_CONFIG_FILE and ~/.config/slack-desk-bot/mcp.json.
+      Evidence: Commit 24cb3bf6baf646bda6860fc6a0b01389a0ad2481: updated README.md, docs/mcp-linear.md, and .env.example to reference only SLACK_AGENT_MCP_CONFIG_FILE and ~/.config/slack-desk-bot/mcp.json outside SLACK_AGENT_CWD.
+- [x] Unit tests in test/mcp-context.test.ts and test/config.test.ts verify untrusted workspace mcp.json is never loaded, and task check + task test pass.
+      Evidence: Commit 24cb3bf6baf646bda6860fc6a0b01389a0ad2481: updated test/mcp-context.test.ts and test/config.test.ts to verify untrusted workspace mcp.json is ignored/rejected; task check (tsc, prettier, config) and task test (373 pass, 0 fail across 32 files) passed.

@@ -1,11 +1,11 @@
 ---
 id: SDB-67
 title: Preinstall ripgrep and fd in the Docker image and clean up container config
-status: in-progress
+status: done
 priority: medium
 labels: [performance, ops]
 created: 2026-12-07T17:22:05Z
-updated: 2026-12-07T17:30:53Z
+updated: 2026-12-07T17:34:23Z
 ---
 
 The container image in `Dockerfile` installs `ca-certificates`, `git`, and `gh`, but omits `ripgrep` (`rg`) and `fd-find` (`fd`). On the first Pi `grep` or `find` tool call inside a container, Pi's `ensureTool()` downloads `rg`/`fd` binaries from GitHub Releases at runtime into `/config/pi-agent/bin`, adding cold-start latency, mutating the mounted config volume, and failing in restricted-egress environments.
@@ -22,7 +22,11 @@ Scope:
 
 ## Acceptance criteria
 
-- [ ] Dockerfile installs ripgrep and fd-find and exposes both rg and fd on PATH for the bun user.
-- [ ] The Dockerfile module-import smoke test executes after USER bun.
-- [ ] compose.yaml passes optional documented runtime settings cleanly without breaking default startup when unset.
-- [ ] test/config-documents.test.ts and task check + task test pass.
+- [x] Dockerfile installs ripgrep and fd-find and exposes both rg and fd on PATH for the bun user.
+      Evidence: Dockerfile installs ripgrep and fd-find and symlinks /usr/bin/fdfind to /usr/local/bin/fd; verified with docker build + docker run as uid=1000(bun) resolving /usr/bin/rg (ripgrep 14.1.1) and /usr/local/bin/fd (fdfind 10.2.0)
+- [x] The Dockerfile module-import smoke test executes after USER bun.
+      Evidence: Moved RUN bun -e "await import('./src/index.ts')" below USER bun in Dockerfile; verified via docker build and test/config-documents.test.ts
+- [x] compose.yaml passes optional documented runtime settings cleanly without breaking default startup when unset.
+      Evidence: compose.yaml passes optional documented runtime settings with ${VAR:-} empty defaults; verified with docker compose config -q and loadConfig() test in test/config-documents.test.ts
+- [x] test/config-documents.test.ts and task check + task test pass.
+      Evidence: bun test test/config-documents.test.ts (7/7 pass), task check (tsc, prettier, check:config), task test (377/377 pass across 32 files), and task check:staged all pass

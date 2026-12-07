@@ -1,11 +1,11 @@
 ---
 id: SDB-61
 title: Unify durable state directory resolution and atomic JSON store helper
-status: in-progress
+status: done
 priority: high
 labels: [architecture, reliability]
 created: 2026-12-07T17:20:34Z
-updated: 2026-12-07T17:22:17Z
+updated: 2026-12-07T17:32:22Z
 ---
 
 State persistence is currently duplicated across seven modules (`ConversationStore`, `ScheduleService`, `AutomationService`, `AbuseGate`, `EventDeduplicator`, `SlackCatchUpStore`, `ThreadReplyStore`) with inconsistent durability and failure handling:
@@ -24,7 +24,11 @@ Scope:
 
 ## Acceptance criteria
 
-- [ ] On Linux when socketPath is inside XDG_RUNTIME_DIR, abuse-state.json, schedules.json, automations.json, slack-denials.json, slack-thread-replies.json, and slack-catch-up.json all resolve under ~/.local/state/slack-desk-bot/.
-- [ ] writeJsonAtomic() creates missing parent directories (0o700), writes atomically via a unique 0o600 temp file with fsync before rename, and leaves no orphan temp files on write errors.
-- [ ] All seven state stores use the shared JsonStateStore helper while preserving existing v1 JSON schemas and fail-closed semantics for AbuseGate.
-- [ ] Quarantined corrupt files always emit a structured operator_error log with moved_to, and existing + new unit tests pass with task check and task test.
+- [x] On Linux when socketPath is inside XDG_RUNTIME_DIR, abuse-state.json, schedules.json, automations.json, slack-denials.json, slack-thread-replies.json, and slack-catch-up.json all resolve under ~/.local/state/slack-desk-bot/.
+      Evidence: Implemented resolveStateDir() and resolveServiceStatePaths() in src/application.ts routing abuse-state.json, schedules.json, automations.json, slack-denials.json, slack-thread-replies.json, and slack-catch-up.json to ~/.local/state/slack-desk-bot/ on Linux when socketPath is inside XDG_RUNTIME_DIR; verified by test/application.test.ts (commit 1f2f57f).
+- [x] writeJsonAtomic() creates missing parent directories (0o700), writes atomically via a unique 0o600 temp file with fsync before rename, and leaves no orphan temp files on write errors.
+      Evidence: Hardened writeJsonAtomic() in src/json-file.ts with mkdirSync(0o700), exclusive random temp file via openSync('wx', 0o600), full writeSync loop + fsyncSync before renameSync, and guaranteed fd close + temp unlink on error; verified by test/json-file.test.ts (commit 1f2f57f).
+- [x] All seven state stores use the shared JsonStateStore helper while preserving existing v1 JSON schemas and fail-closed semantics for AbuseGate.
+      Evidence: Added JsonStateStore<T> in src/json-file.ts and migrated ConversationStore, ScheduleService, AutomationService, AbuseGate (onCorrupt: 'throw'), EventDeduplicator, SlackCatchUpStore, and ThreadReplyStore while preserving existing JSON schemas and AbuseGate fail-closed behavior; verified across all store unit tests (commit 1f2f57f).
+- [x] Quarantined corrupt files always emit a structured operator_error log with moved_to, and existing + new unit tests pass with task check and task test.
+      Evidence: JsonStateStore quarantine path always emits structured operator_error with moved_to across all quarantine stores; verified by new/updated tests in test/json-file.test.ts, test/conversation-store.test.ts, test/event-deduplicator.test.ts, test/thread-reply-store.test.ts plus full task check and task test (377/377 pass, commit 1f2f57f).
