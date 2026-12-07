@@ -1,12 +1,12 @@
 ---
 id: SDB-76
 title: Decompose src/slack.ts and src/brokered-commands.ts monoliths
-status: in-progress
+status: done
 priority: medium
 labels: [architecture]
 blocked_by: [SDB-59, SDB-64, SDB-65, SDB-66, SDB-68, SDB-71]
 created: 2026-12-07T17:23:00Z
-updated: 2026-12-07T18:27:26Z
+updated: 2026-12-07T18:28:22Z
 ---
 
 Two files—`src/slack.ts` (1,893 lines) and `src/brokered-commands.ts` (1,972 lines)—account for ~28% of the entire `src/` tree and mix unrelated responsibilities, making security audits, targeted changes, and unit testing harder than necessary.
