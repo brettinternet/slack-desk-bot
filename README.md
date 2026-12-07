@@ -164,6 +164,13 @@ slack-desk schedule cancel <id>
 
 Watches poll every 15 minutes and DM the creator once on a match. They expire after 30 days and report after three failed checks. Existing matches are reported up front instead of creating a watch.
 
+```sh
+slack-desk automation list
+slack-desk automation pause <id>
+slack-desk automation resume <id>
+slack-desk automation cancel <id>
+```
+
 | Source | Matches                                                 | Requires                   |
 | ------ | ------------------------------------------------------- | -------------------------- |
 | Linear | `completed` status type, or a named status              | MCP `get_issue`            |
@@ -201,6 +208,8 @@ slack-desk dm audit                       # last 100 bot DMs
 slack-desk dm audit --to U0123
 slack-desk dm audit --since 2026-03-01 --json
 slack-desk channel leave C0123            # or G… for private
+slack-desk automation list                # list watches/automations
+slack-desk automation pause <id>          # or resume / cancel
 slack-desk abuse list                     # blocks, grants, recent abuse events
 slack-desk abuse block U0123 --for 1d     # permanent without --for
 slack-desk abuse unblock U0123            # also clears a cooldown

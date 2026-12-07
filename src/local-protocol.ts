@@ -2,6 +2,7 @@ import type { ConversationEvent } from "./conversation-coordinator.ts";
 
 export const LOCAL_PROTOCOL_VERSION = 1;
 export const MAX_LOCAL_FRAME_BYTES = 64 * 1024;
+export const MAX_LOCAL_RESPONSE_BYTES = 8 * 1024 * 1024;
 
 /**
  * Requester ID for local terminal turns. Slack user IDs are uppercase and
@@ -24,6 +25,10 @@ export type LocalRequestType =
   | "schedule-create"
   | "schedule-update"
   | "schedule-cancel"
+  | "automation-list"
+  | "automation-pause"
+  | "automation-resume"
+  | "automation-cancel"
   | "abuse-list"
   | "abuse-block"
   | "abuse-unblock"
@@ -83,6 +88,10 @@ const REQUEST_TYPES: readonly string[] = [
   "schedule-create",
   "schedule-update",
   "schedule-cancel",
+  "automation-list",
+  "automation-pause",
+  "automation-resume",
+  "automation-cancel",
   "abuse-list",
   "abuse-block",
   "abuse-unblock",

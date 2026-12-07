@@ -9,6 +9,7 @@ import type {
   DirectMessageReceipt,
 } from "./agent.ts";
 import type { ConversationCoordinator, ConversationEvent } from "./conversation-coordinator.ts";
+import type { AutomationService } from "./automations.ts";
 import type { ScheduleInput, ScheduleService } from "./schedules.ts";
 import type { DmAuditConversationsPage, DmAuditMessagesPage, DmAuditQuery } from "./dm-audit.ts";
 import type { PersonMatch } from "./people-lookup.ts";
@@ -18,14 +19,15 @@ import {
   LOCAL_OPERATOR_ID,
   LOCAL_PROTOCOL_VERSION,
   MAX_LOCAL_FRAME_BYTES,
+  MAX_LOCAL_RESPONSE_BYTES,
   type LocalRequest,
 } from "./local-protocol.ts";
 
-export { LOCAL_PROTOCOL_VERSION, MAX_LOCAL_FRAME_BYTES };
+export { LOCAL_PROTOCOL_VERSION, MAX_LOCAL_FRAME_BYTES, MAX_LOCAL_RESPONSE_BYTES };
 
 const MAX_LOCAL_CLIENTS = 8;
 const MAX_PENDING_REQUESTS = 4;
-const MAX_BUFFERED_BYTES = 256 * 1024;
+const MAX_BUFFERED_BYTES = MAX_LOCAL_RESPONSE_BYTES;
 
 interface LocalControlOptions {
   socketPath: string;
@@ -37,6 +39,7 @@ interface LocalControlOptions {
   auditDmMessages?: (query: DmAuditQuery) => Promise<DmAuditMessagesPage>;
   findPeople?: (query: string) => Promise<PersonMatch[]>;
   schedules?: ScheduleService;
+  automations?: AutomationService;
   abuse?: AbuseGate;
   /**
    * Test seam for simulating a rejected peer. Neither Node nor Bun exposes
@@ -308,6 +311,18 @@ export class LocalControlServer {
       if (request.type === "schedule-create") return schedules.create(input, LOCAL_OPERATOR_ID);
       if (typeof request.id !== "string") throw new Error("id is required");
       return schedules.update(request.id, input, LOCAL_OPERATOR_ID, true);
+    }
+    if (request.type.startsWith("automation-")) {
+      const automations = this.options.automations;
+      if (!automations) throw new Error("Automations are unavailable");
+      if (request.type === "automation-list") return automations.list(LOCAL_OPERATOR_ID, true);
+      if (typeof request.id !== "string" || !request.id) throw new Error("id is required");
+      if (request.type === "automation-pause")
+        return automations.pause(request.id, LOCAL_OPERATOR_ID, true);
+      if (request.type === "automation-resume")
+        return automations.resume(request.id, LOCAL_OPERATOR_ID, true);
+      automations.cancel(request.id, LOCAL_OPERATOR_ID, true);
+      return { cancelled: request.id };
     }
     if (!client.conversationId) throw new Error("Attach to a session first");
     if (request.type === "run") {

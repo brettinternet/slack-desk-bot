@@ -1,4 +1,5 @@
 import {
+  AgentCancelledError,
   type AgentAdmission,
   type AgentCommand,
   type AgentRequest,
@@ -10,7 +11,7 @@ import {
 import { LOCAL_OPERATOR_ID } from "./local-protocol.ts";
 
 export type ConversationEventType =
-  "queued" | "started" | "tool-use" | "response" | "failure" | "cancellation";
+  "queued" | "started" | "tool-use" | "response" | "failure" | "warning" | "cancellation";
 
 export type ConversationRequesterKind = "slack" | "operator";
 
@@ -100,11 +101,13 @@ export class ConversationCoordinator implements CancellableAgentBackend {
       await this.publishOperatorExchange({ conversationId, prompt, response });
       return response;
     } catch (error) {
-      await this.publishOperatorExchange({
-        conversationId,
-        prompt,
-        response: "The local operator request failed.",
-      });
+      if (!(error instanceof AgentCancelledError)) {
+        await this.publishOperatorExchange({
+          conversationId,
+          prompt,
+          response: "The local operator request failed.",
+        });
+      }
       throw error;
     }
   }
@@ -147,7 +150,22 @@ export class ConversationCoordinator implements CancellableAgentBackend {
   }
 
   private async publishOperatorExchange(exchange: OperatorExchange): Promise<void> {
-    await Promise.allSettled([...this.operatorListeners].map((listener) => listener(exchange)));
+    const results = await Promise.allSettled(
+      [...this.operatorListeners].map((listener) => listener(exchange)),
+    );
+    const rejected = results.find(
+      (result): result is PromiseRejectedResult => result.status === "rejected",
+    );
+    if (!rejected) return;
+    const detail =
+      rejected.reason instanceof Error && rejected.reason.message
+        ? rejected.reason.message
+        : "unknown error";
+    this.emit({
+      type: "warning",
+      conversationId: exchange.conversationId,
+      error: boundedEventText(`Failed to publish operator exchange to Slack: ${detail}`),
+    });
   }
 
   private observer(

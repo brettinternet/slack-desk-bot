@@ -87,6 +87,7 @@ test("MCP advertises lookup and explicit-ID DM and forwards through the socket",
       });
       expect(unknown.isError).toBe(true);
       expect(JSON.stringify(unknown)).toContain("Do not resend");
+      expect(JSON.stringify(unknown)).toContain("20 ms");
       expect(sent).toEqual([
         { userId: "U0BOB", text: "hi" },
         { userId: "U0BOB", text: "slow" },
@@ -95,6 +96,26 @@ test("MCP advertises lookup and explicit-ID DM and forwards through the socket",
     } finally {
       await shortClient.close();
       await shortServer.close();
+    }
+
+    // find_people returns structured MCP isError tool results on socket failure instead of throwing JSON-RPC errors.
+    const brokenServer = createMcpServer(join(directory, "missing.sock"), 50);
+    const brokenClient = new Client({ name: "broken-socket", version: "1" });
+    const [brokenClientTransport, brokenServerTransport] = InMemoryTransport.createLinkedPair();
+    try {
+      await Promise.all([
+        brokenClient.connect(brokenClientTransport),
+        brokenServer.connect(brokenServerTransport),
+      ]);
+      const failedLookup = await brokenClient.callTool({
+        name: "find_people",
+        arguments: { query: "Bob" },
+      });
+      expect(failedLookup.isError).toBe(true);
+      expect(Array.isArray(failedLookup.content)).toBe(true);
+    } finally {
+      await brokenClient.close();
+      await brokenServer.close();
     }
 
     // Exercise the actual stdio entrypoint, not just its in-process tool registration.

@@ -31,14 +31,26 @@ export function createMcpServer(socketPath: string, timeoutMs = 30_000): McpServ
       inputSchema: { query: z.string().min(2).max(200) },
       annotations: { readOnlyHint: true },
     },
-    async ({ query }) => ({
-      content: [
-        {
-          type: "text",
-          text: JSON.stringify(await requestLocal(socketPath, "find-people", { query }, timeoutMs)),
-        },
-      ],
-    }),
+    async ({ query }) => {
+      try {
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: JSON.stringify(
+                await requestLocal(socketPath, "find-people", { query }, timeoutMs),
+              ),
+            },
+          ],
+        };
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : "SlackDeskBot request failed";
+        return {
+          isError: true,
+          content: [{ type: "text" as const, text: reason }],
+        };
+      }
+    },
   );
   server.registerTool(
     "send_dm",

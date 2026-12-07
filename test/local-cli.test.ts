@@ -1,24 +1,28 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { type AgentBackend, QueuedAgentBackend } from "../src/agent.ts";
+import { AutomationService } from "../src/automations.ts";
+import { ConversationCoordinator } from "../src/conversation-coordinator.ts";
+import { LocalControlServer } from "../src/local-control.ts";
 import {
   ConversationEventFormatter,
   auditDms,
   formatHistory,
   formatSessions,
+  main,
   parseArguments,
-  parseDmAuditArguments,
-  parseAbuseArguments,
-  parseScheduleArguments,
 } from "../src/local-cli.ts";
 import { isLocalServerMessage, LOCAL_PROTOCOL_VERSION } from "../src/local-protocol.ts";
 import type { LocalClient } from "../src/local-client.ts";
 
 describe("slack-desk argument parsing", () => {
-  test("accepts both --socket forms and rejects unusable invocations", () => {
+  test("accepts both --socket forms across all subcommands and rejects unusable invocations", () => {
+    expect(parseArguments([])).toEqual({ command: "help", socketPath: undefined });
     expect(parseArguments(["sessions"])).toEqual({
       command: "sessions",
-      sessionId: undefined,
       socketPath: undefined,
     });
     expect(parseArguments(["attach", "f82ab719"])).toMatchObject({
@@ -30,12 +34,28 @@ describe("slack-desk argument parsing", () => {
       sessionId: "abc",
       socketPath: "/tmp/b.sock",
     });
+    expect(parseArguments(["--socket", "/tmp/a.sock", "identities", "list"])).toEqual({
+      command: "identities",
+      args: ["list"],
+      socketPath: "/tmp/a.sock",
+    });
+    expect(parseArguments(["--socket=/tmp/a.sock", "identities", "scan"])).toEqual({
+      command: "identities",
+      args: ["scan"],
+      socketPath: "/tmp/a.sock",
+    });
 
-    expect(() => parseArguments([])).toThrow("Usage");
+    expect(() => parseArguments(["--socket", "/tmp/a.sock"])).toThrow("Usage");
     expect(() => parseArguments(["bogus"])).toThrow("Usage");
     expect(() => parseArguments(["attach"])).toThrow("Usage");
-    expect(parseArguments(["attach", "abc", "--history", "50"]).historyLimit).toBe(50);
-    expect(parseArguments(["attach", "abc", "--no-history"]).historyLimit).toBe(0);
+    expect(parseArguments(["attach", "abc", "--history", "50"])).toMatchObject({
+      command: "attach",
+      historyLimit: 50,
+    });
+    expect(parseArguments(["attach", "abc", "--no-history"])).toMatchObject({
+      command: "attach",
+      historyLimit: 0,
+    });
     expect(() => parseArguments(["sessions", "--history", "20"])).toThrow("Usage");
     expect(() => parseArguments(["attach", "abc", "--history", "101"])).toThrow("0-100");
     expect(() => parseArguments(["--socket"])).toThrow("--socket requires a path");
@@ -62,20 +82,57 @@ describe("slack-desk argument parsing", () => {
       expect(() => parseArguments(args)).toThrow("Usage");
   });
 
+  test("parses automation subcommands and rejects malformed arguments", () => {
+    expect(parseArguments(["automation", "list"])).toEqual({
+      command: "automation",
+      type: "automation-list",
+      socketPath: undefined,
+    });
+    expect(parseArguments(["--socket", "/tmp/a.sock", "automation", "pause", "auto-1"])).toEqual({
+      command: "automation",
+      type: "automation-pause",
+      id: "auto-1",
+      socketPath: "/tmp/a.sock",
+    });
+    expect(parseArguments(["--socket=/tmp/a.sock", "automation", "resume", "auto-1"])).toEqual({
+      command: "automation",
+      type: "automation-resume",
+      id: "auto-1",
+      socketPath: "/tmp/a.sock",
+    });
+    expect(parseArguments(["automation", "cancel", "auto-1"])).toEqual({
+      command: "automation",
+      type: "automation-cancel",
+      id: "auto-1",
+      socketPath: undefined,
+    });
+    for (const args of [
+      ["automation"],
+      ["automation", "list", "extra"],
+      ["automation", "pause"],
+      ["automation", "pause", "--bad"],
+      ["automation", "resume", "a", "b"],
+      ["automation", "delete", "a"],
+    ])
+      expect(() => parseArguments(args)).toThrow("Usage");
+  });
+
   test("parses abuse control durations and defaults grants to one hour", () => {
-    expect(parseAbuseArguments(["abuse", "block", "U0BOB"])).toEqual({
+    expect(parseArguments(["abuse", "block", "U0BOB"])).toEqual({
+      command: "abuse",
       type: "abuse-block",
       userId: "U0BOB",
       socketPath: undefined,
     });
     expect(
-      parseAbuseArguments(["--socket=/tmp/a.sock", "abuse", "block", "U0BOB", "--for", "2h"]),
-    ).toMatchObject({ socketPath: "/tmp/a.sock", durationMs: 7_200_000 });
-    expect(parseAbuseArguments(["abuse", "grant", "U0BOB"])).toMatchObject({
+      parseArguments(["--socket=/tmp/a.sock", "abuse", "block", "U0BOB", "--for", "2h"]),
+    ).toMatchObject({ command: "abuse", socketPath: "/tmp/a.sock", durationMs: 7_200_000 });
+    expect(parseArguments(["abuse", "grant", "U0BOB"])).toMatchObject({
+      command: "abuse",
       type: "abuse-grant",
       durationMs: 3_600_000,
     });
-    expect(() => parseAbuseArguments(["abuse", "grant", "U0BOB", "--for", "1w"])).toThrow(
+    expect(() => parseArguments(["abuse", "grant", "U0BOB", "--for", "1w"])).toThrow(
       "--for requires a duration",
     );
     for (const args of [
@@ -84,7 +141,7 @@ describe("slack-desk argument parsing", () => {
       ["abuse", "revoke", "U0BOB", "--for", "1h"],
       ["abuse", "ban", "U0BOB"],
     ])
-      expect(() => parseAbuseArguments(args)).toThrow("Usage");
+      expect(() => parseArguments(args)).toThrow("Usage");
   });
 });
 
@@ -109,6 +166,8 @@ describe("slack-desk help", () => {
       expect(result.stdout).toContain("channel leave <channel-id>");
       expect(result.stdout).toContain("Schedules\n");
       expect(result.stdout).toContain("--weekly");
+      expect(result.stdout).toContain("Automations\n");
+      expect(result.stdout).toContain("automation list");
       expect(result.stdout).toContain("Identities\n");
     }
   });
@@ -137,7 +196,7 @@ describe("slack-desk help", () => {
 describe("DM audit CLI", () => {
   test("defaults to the 100 most recent messages and validates optional filters", () => {
     expect(
-      parseDmAuditArguments([
+      parseArguments([
         "--socket",
         "/tmp/test.sock",
         "dm",
@@ -149,24 +208,26 @@ describe("DM audit CLI", () => {
         "--json",
       ]),
     ).toEqual({
+      command: "dm-audit",
       socketPath: "/tmp/test.sock",
       oldest: String(Date.parse("2026-03-01") / 1000 - 0.000001),
       recentOnly: false,
       userId: "U0BOB",
       json: true,
     });
-    expect(parseDmAuditArguments(["dm", "audit"])).toEqual({
+    expect(parseArguments(["dm", "audit"])).toEqual({
+      command: "dm-audit",
       socketPath: undefined,
       oldest: "0",
       recentOnly: true,
       userId: undefined,
       json: false,
     });
-    expect(() => parseDmAuditArguments(["dm", "audit", "--since"])).toThrow("Usage");
-    expect(() => parseDmAuditArguments(["dm", "audit", "--since", "2026-02-30"])).toThrow("Usage");
-    expect(() =>
-      parseDmAuditArguments(["dm", "audit", "--since", "2026-03-01", "--to", "oops"]),
-    ).toThrow("Usage");
+    expect(() => parseArguments(["dm", "audit", "--since"])).toThrow("Usage");
+    expect(() => parseArguments(["dm", "audit", "--since", "2026-02-30"])).toThrow("Usage");
+    expect(() => parseArguments(["dm", "audit", "--since", "2026-03-01", "--to", "oops"])).toThrow(
+      "Usage",
+    );
   });
 
   test("streams every page of bot messages without printing other recipients", async () => {
@@ -257,11 +318,11 @@ describe("DM audit CLI", () => {
             },
     } as unknown as LocalClient;
     const lines: string[] = [];
-    await expect(
-      auditDms(client, parseDmAuditArguments(["dm", "audit", "--since", "2026-09-21"]), (line) =>
-        lines.push(line),
-      ),
-    ).rejects.toThrow("restart the service");
+    const parsedSince = parseArguments(["dm", "audit", "--since", "2026-09-21"]);
+    if (parsedSince.command !== "dm-audit") throw new Error("expected dm-audit");
+    await expect(auditDms(client, parsedSince, (line) => lines.push(line))).rejects.toThrow(
+      "restart the service",
+    );
     expect(lines).toEqual([]);
   });
 
@@ -327,19 +388,17 @@ describe("DM audit CLI", () => {
       },
     } as unknown as LocalClient;
     const lines: string[] = [];
-    await auditDms(client, parseDmAuditArguments(["dm", "audit", "--json"]), (line) =>
-      lines.push(line),
-    );
+    const parsedAll = parseArguments(["dm", "audit", "--json"]);
+    if (parsedAll.command !== "dm-audit") throw new Error("expected dm-audit");
+    await auditDms(client, parsedAll, (line) => lines.push(line));
     const messages = lines.map((line) => JSON.parse(line));
     expect(messages).toHaveLength(100);
     expect(messages[0]).toMatchObject({ ts: "200.000001", recipientId: "U0ALICE" });
     expect(messages.at(-1)).toMatchObject({ ts: "22.000001", recipientId: "U0ALICE" });
     const filtered: string[] = [];
-    await auditDms(
-      client,
-      parseDmAuditArguments(["dm", "audit", "--to", "U0BOB", "--json"]),
-      (line) => filtered.push(line),
-    );
+    const parsedFiltered = parseArguments(["dm", "audit", "--to", "U0BOB", "--json"]);
+    if (parsedFiltered.command !== "dm-audit") throw new Error("expected dm-audit");
+    await auditDms(client, parsedFiltered, (line) => filtered.push(line));
     expect(filtered).toHaveLength(60);
     expect(filtered.every((line) => JSON.parse(line).recipientId === "U0BOB")).toBe(true);
   });
@@ -348,7 +407,7 @@ describe("DM audit CLI", () => {
 describe("schedule CLI parsing", () => {
   test("accepts one-off, daily, weekly, update and cancellation", () => {
     expect(
-      parseScheduleArguments([
+      parseArguments([
         "schedule",
         "add",
         "U0BOB",
@@ -358,11 +417,12 @@ describe("schedule CLI parsing", () => {
         "--flag",
       ]),
     ).toMatchObject({
+      command: "schedule",
       type: "schedule-create",
       input: { userId: "U0BOB", text: "hello --flag", at: "2026-12-01T09:00:00Z" },
     });
     expect(
-      parseScheduleArguments([
+      parseArguments([
         "--socket",
         "/tmp/bot.sock",
         "schedule",
@@ -378,16 +438,92 @@ describe("schedule CLI parsing", () => {
         "standup",
       ]),
     ).toMatchObject({
+      command: "schedule",
       socketPath: "/tmp/bot.sock",
       type: "schedule-update",
       id: "abc",
       input: { recurrence: { time: "09:00", timezone: "America/New_York", weekdays: [1, 3] } },
     });
-    expect(parseScheduleArguments(["schedule", "list"]).type).toBe("schedule-list");
-    expect(parseScheduleArguments(["schedule", "cancel", "abc"]).type).toBe("schedule-cancel");
-    expect(() =>
-      parseScheduleArguments(["schedule", "add", "U0BOB", "--daily", "09:00", "text"]),
-    ).toThrow("Usage");
+    expect(parseArguments(["schedule", "list"])).toMatchObject({
+      command: "schedule",
+      type: "schedule-list",
+    });
+    expect(parseArguments(["schedule", "cancel", "abc"])).toMatchObject({
+      command: "schedule",
+      type: "schedule-cancel",
+      id: "abc",
+    });
+    expect(() => parseArguments(["schedule", "add", "U0BOB", "--daily", "09:00", "text"])).toThrow(
+      "Usage",
+    );
+  });
+});
+
+describe("automation CLI end-to-end", () => {
+  test("lists, pauses, resumes, and cancels automations through control.sock", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "slack-desk-auto-cli-"));
+    const socketPath = join(directory, "control.sock");
+    const automations = new AutomationService(
+      join(directory, "automations.json"),
+      {
+        "linear-issue": {
+          fields: ["status"],
+          validId: () => true,
+          read: async () => ({
+            fields: { status: "In Progress" },
+            url: "https://linear.app/ENG-7",
+          }),
+        },
+      },
+      async () => {},
+    );
+    const { automation } = await automations.create(
+      {
+        source: { kind: "linear-issue", id: "ENG-7" },
+        condition: { field: "status", equals: "Done" },
+      },
+      "U0ALICE",
+    );
+    const backend: AgentBackend = { run: async () => "ok", dispose: () => {} };
+    const coordinator = new ConversationCoordinator(
+      new QueuedAgentBackend(backend, {
+        timeoutMs: 1_000,
+        queueWaitMs: 1_000,
+        maxQueuedPerConversation: 1,
+        maxConcurrentConversations: 1,
+        maxGlobalQueue: 1,
+        maxPendingPerRequester: 1,
+        rateLimitBurst: 1,
+        rateLimitRefillMs: 1_000,
+      }),
+    );
+    const server = new LocalControlServer({ socketPath, coordinator, automations });
+    await server.start();
+    const lines: string[] = [];
+    const originalLog = console.log;
+    console.log = (...args: unknown[]) => lines.push(args.join(" "));
+    try {
+      await main(["--socket", socketPath, "automation", "list"]);
+      expect(lines.at(-1)).toContain(`${automation!.id} active linear-issue:ENG-7 status=Done`);
+
+      await main(["--socket", socketPath, "automation", "pause", automation!.id]);
+      expect(lines.at(-1)).toBe(`Paused ${automation!.id}`);
+
+      await main(["--socket", socketPath, "automation", "resume", automation!.id]);
+      expect(lines.at(-1)).toBe(`Resumed ${automation!.id}`);
+
+      await main(["--socket", socketPath, "automation", "cancel", automation!.id]);
+      expect(lines.at(-1)).toBe(`Cancelled ${automation!.id}`);
+
+      await main(["--socket", socketPath, "automation", "list"]);
+      expect(lines.at(-1)).toBe("No automations.");
+    } finally {
+      console.log = originalLog;
+      await server.stop();
+      await automations.stop();
+      coordinator.dispose();
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 });
 
@@ -424,6 +560,13 @@ describe("slack-desk output formatting", () => {
         response: "safe\u001b[31m red",
       }),
     ).toEqual(["agent> safe red"]);
+    expect(
+      formatter.format({
+        type: "warning",
+        conversationId: "C1:1",
+        error: "Failed to publish operator exchange to Slack: channel_not_found",
+      }),
+    ).toEqual(["warning> Failed to publish operator exchange to Slack: channel_not_found"]);
 
     expect(
       formatHistory({

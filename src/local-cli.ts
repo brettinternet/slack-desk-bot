@@ -2,13 +2,13 @@
 import { createInterface } from "node:readline";
 import type { ConversationSummary, DirectMessageReceipt } from "./agent.ts";
 import { defaultSocketPath } from "./config.ts";
+import type { Automation } from "./automations.ts";
 import type { Schedule, ScheduleInput } from "./schedules.ts";
 import type { AbuseSnapshot } from "./abuse-gate.ts";
 import type { DmAuditConversationsPage, DmAuditMessage, DmAuditMessagesPage } from "./dm-audit.ts";
 import { IDENTITY_USAGE, runIdentityCommand } from "./identity-cli.ts";
 import { LocalClient } from "./local-client.ts";
 import type { ConversationEvent } from "./conversation-coordinator.ts";
-import type { LocalRequestType } from "./local-protocol.ts";
 
 const USAGE = "Usage: slack-desk --help";
 const HELP = `Usage: slack-desk [--socket <path>] <command> [options]
@@ -40,6 +40,12 @@ Schedules
       --weekly <0-6,...> --time <HH:mm> --tz <zone>
                                     Repeat on weekdays (0 = Sunday)
 
+Automations
+  automation list                  List watches/automations
+  automation pause <id>            Pause an automation
+  automation resume <id>           Resume a paused automation
+  automation cancel <id>           Cancel an automation
+
 Abuse controls
   abuse list                       Show blocks, grants, and recent abuse events
   abuse block <user-id> [--for <duration>]
@@ -60,16 +66,11 @@ Options
   --socket <path>                  Use a different local service socket
   -h, --help                       Show this help (no service needed)`;
 
-function isHelpRequest(args: readonly string[]): boolean {
-  const commandArgs =
-    args[0] === "--socket"
-      ? args.slice(2)
-      : args[0]?.startsWith("--socket=")
-        ? args.slice(1)
-        : args;
-  if (commandArgs.length === 0) return args.length === 0;
-  if (commandArgs[0] === "dm" && commandArgs[1] !== "audit" && commandArgs.length > 2) return false; // Flag-like words after a DM recipient are message text.
-  return commandArgs.some((arg) => arg === "--help" || arg === "-h");
+function isHelpTokens(rawArgs: readonly string[], tokens: readonly string[]): boolean {
+  if (tokens.length === 0) return rawArgs.length === 0;
+  // Flag-like words after a DM recipient are message text.
+  if (tokens[0] === "dm" && tokens[1] !== "audit" && tokens.length > 2) return false;
+  return tokens.some((arg) => arg === "--help" || arg === "-h");
 }
 
 function terminalText(text: string): string {
@@ -148,6 +149,9 @@ export class ConversationEventFormatter {
     if (event.type === "failure") {
       return [`agent error> ${terminalText(event.error ?? "request failed")}`];
     }
+    if (event.type === "warning") {
+      return [`warning> ${terminalText(event.error ?? "warning")}`];
+    }
     if (event.type !== "queued" && event.type !== "started") return [];
 
     const prompt = this.promptLine(event);
@@ -190,7 +194,7 @@ async function attach(
   const formatter = new ConversationEventFormatter();
   client.onEvent = (event) => {
     for (const line of formatter.format(event)) {
-      if (event.type === "failure") console.error(line);
+      if (event.type === "failure" || event.type === "warning") console.error(line);
       else console.log(line);
     }
   };
@@ -225,76 +229,60 @@ async function attach(
   await new Promise<void>((resolve) => input.once("close", resolve));
 }
 
-export function parseArguments(args: readonly string[]): {
-  command: "sessions" | "attach" | "dm" | "leave";
-  sessionId?: string;
-  channelId?: string;
+export interface DmAuditOptions {
+  oldest: string;
+  recentOnly: boolean;
   userId?: string;
-  text?: string;
-  socketPath?: string;
-  historyLimit?: number;
-} {
-  const positional: string[] = [];
-  let dmText: string[] | undefined;
-  let socketPath: string | undefined;
-  let historyLimit: number | undefined;
-  for (let index = 0; index < args.length; index++) {
-    const value = args[index]!;
-    if (value === "--socket") {
-      socketPath = args[++index];
-      if (!socketPath) throw new Error("--socket requires a path");
-    } else if (value.startsWith("--socket=")) {
-      socketPath = value.slice("--socket=".length);
-      if (!socketPath) throw new Error("--socket requires a path");
-    } else if (value === "--no-history") {
-      historyLimit = 0;
-    } else if (value === "--history") {
-      const requested = args[++index];
-      if (!requested || !/^\d+$/.test(requested)) throw new Error("--history requires 0-100");
-      historyLimit = Number(requested);
-      if (historyLimit > 100) throw new Error("--history requires 0-100");
-    } else if (value.startsWith("--history=")) {
-      const requested = value.slice("--history=".length);
-      if (!/^\d+$/.test(requested)) throw new Error("--history requires 0-100");
-      historyLimit = Number(requested);
-      if (historyLimit > 100) throw new Error("--history requires 0-100");
-    } else if (positional[0] === "dm" && positional.length === 2) {
-      // Everything after the recipient is message text, including flag-like words.
-      dmText = args.slice(index);
-      break;
-    } else {
-      positional.push(value);
-    }
-  }
-  const [command, sessionId] = positional;
-  if (command === "channel") {
-    if (
-      sessionId !== "leave" ||
-      positional.length !== 3 ||
-      !/^[CG][A-Z0-9]+$/.test(positional[2]!) ||
-      historyLimit !== undefined
-    )
-      throw new Error(USAGE);
-    return { command: "leave", channelId: positional[2], socketPath };
-  }
-  if (command === "dm") {
-    const text = dmText?.join(" ").trim();
-    if (!sessionId || !text || historyLimit !== undefined) throw new Error(USAGE);
-    return { command, userId: sessionId, text, socketPath };
-  }
-  if (command !== "sessions" && command !== "attach") {
-    throw new Error(USAGE);
-  }
-  if (command === "attach" && !sessionId) throw new Error(USAGE);
-  if (command === "sessions" && historyLimit !== undefined) throw new Error(USAGE);
-  return { command, sessionId, socketPath, historyLimit };
+  json: boolean;
 }
 
-export function parseScheduleArguments(args: readonly string[]): {
+const ABUSE_TYPES = {
+  list: "abuse-list",
+  block: "abuse-block",
+  unblock: "abuse-unblock",
+  grant: "abuse-grant",
+  revoke: "abuse-revoke",
+} as const;
+
+const AUTOMATION_TYPES = {
+  list: "automation-list",
+  pause: "automation-pause",
+  resume: "automation-resume",
+  cancel: "automation-cancel",
+} as const;
+
+export type ParsedCliCommand =
+  | { command: "help"; socketPath?: string }
+  | { command: "sessions"; socketPath?: string }
+  | { command: "attach"; sessionId: string; historyLimit?: number; socketPath?: string }
+  | { command: "leave"; channelId: string; socketPath?: string }
+  | { command: "dm"; userId: string; text: string; socketPath?: string }
+  | ({ command: "dm-audit"; socketPath?: string } & DmAuditOptions)
+  | {
+      command: "schedule";
+      type: "schedule-list" | "schedule-create" | "schedule-update" | "schedule-cancel";
+      id?: string;
+      input?: ScheduleInput;
+      socketPath?: string;
+    }
+  | {
+      command: "automation";
+      type: (typeof AUTOMATION_TYPES)[keyof typeof AUTOMATION_TYPES];
+      id?: string;
+      socketPath?: string;
+    }
+  | {
+      command: "abuse";
+      type: (typeof ABUSE_TYPES)[keyof typeof ABUSE_TYPES];
+      userId?: string;
+      durationMs?: number;
+      socketPath?: string;
+    }
+  | { command: "identities"; args: string[]; socketPath?: string };
+
+function extractLeadingSocket(args: readonly string[]): {
   socketPath?: string;
-  type: LocalRequestType;
-  id?: string;
-  input?: ScheduleInput;
+  tokens: string[];
 } {
   const tokens = [...args];
   let socketPath: string | undefined;
@@ -303,14 +291,28 @@ export function parseScheduleArguments(args: readonly string[]): {
     tokens.splice(0, 2);
     if (!socketPath) throw new Error("--socket requires a path");
   } else if (tokens[0]?.startsWith("--socket=")) {
-    socketPath = tokens.shift()!.slice(9);
+    socketPath = tokens.shift()!.slice("--socket=".length);
     if (!socketPath) throw new Error("--socket requires a path");
   }
-  if (tokens.shift() !== "schedule") throw new Error(USAGE);
+  return { socketPath, tokens };
+}
+
+function parseHistoryLimit(raw: string | undefined): number {
+  if (!raw || !/^\d+$/.test(raw)) throw new Error("--history requires 0-100");
+  const limit = Number(raw);
+  if (limit > 100) throw new Error("--history requires 0-100");
+  return limit;
+}
+
+function parseScheduleSubcommand(
+  tokens: string[],
+  socketPath?: string,
+): Extract<ParsedCliCommand, { command: "schedule" }> {
   const verb = tokens.shift();
-  if (verb === "list" && tokens.length === 0) return { socketPath, type: "schedule-list" };
+  if (verb === "list" && tokens.length === 0)
+    return { command: "schedule", socketPath, type: "schedule-list" };
   if (verb === "cancel" && tokens.length === 1)
-    return { socketPath, type: "schedule-cancel", id: tokens[0] };
+    return { command: "schedule", socketPath, type: "schedule-cancel", id: tokens[0] };
   if (verb !== "add" && verb !== "update") throw new Error(USAGE);
   const id = verb === "update" ? tokens.shift() : undefined;
   const userId = tokens.shift();
@@ -351,40 +353,41 @@ export function parseScheduleArguments(args: readonly string[]): {
       ? { at }
       : { recurrence: { time: time!, timezone: timezone!, ...(weekdays ? { weekdays } : {}) } }),
   };
-  return { socketPath, type: verb === "add" ? "schedule-create" : "schedule-update", id, input };
+  return {
+    command: "schedule",
+    socketPath,
+    type: verb === "add" ? "schedule-create" : "schedule-update",
+    id,
+    input,
+  };
 }
 
-const ABUSE_TYPES = {
-  list: "abuse-list",
-  block: "abuse-block",
-  unblock: "abuse-unblock",
-  grant: "abuse-grant",
-  revoke: "abuse-revoke",
-} as const;
-
-export function parseAbuseArguments(args: readonly string[]): {
-  socketPath?: string;
-  type: (typeof ABUSE_TYPES)[keyof typeof ABUSE_TYPES];
-  userId?: string;
-  durationMs?: number;
-} {
-  const tokens = [...args];
-  let socketPath: string | undefined;
-  if (tokens[0] === "--socket") {
-    socketPath = tokens[1];
-    tokens.splice(0, 2);
-    if (!socketPath) throw new Error("--socket requires a path");
-  } else if (tokens[0]?.startsWith("--socket=")) {
-    socketPath = tokens.shift()!.slice(9);
-    if (!socketPath) throw new Error("--socket requires a path");
+function parseAutomationSubcommand(
+  tokens: string[],
+  socketPath?: string,
+): Extract<ParsedCliCommand, { command: "automation" }> {
+  const verb = tokens.shift();
+  if (!verb || !(verb in AUTOMATION_TYPES)) throw new Error(USAGE);
+  const type = AUTOMATION_TYPES[verb as keyof typeof AUTOMATION_TYPES];
+  if (type === "automation-list") {
+    if (tokens.length > 0) throw new Error(USAGE);
+    return { command: "automation", socketPath, type };
   }
-  if (tokens.shift() !== "abuse") throw new Error(USAGE);
+  const id = tokens.shift();
+  if (!id || id.startsWith("--") || tokens.length > 0) throw new Error(USAGE);
+  return { command: "automation", socketPath, type, id };
+}
+
+function parseAbuseSubcommand(
+  tokens: string[],
+  socketPath?: string,
+): Extract<ParsedCliCommand, { command: "abuse" }> {
   const verb = tokens.shift();
   if (!verb || !(verb in ABUSE_TYPES)) throw new Error(USAGE);
   const type = ABUSE_TYPES[verb as keyof typeof ABUSE_TYPES];
   if (type === "abuse-list") {
     if (tokens.length > 0) throw new Error(USAGE);
-    return { socketPath, type };
+    return { command: "abuse", socketPath, type };
   }
   const userId = tokens.shift();
   if (!userId || userId.startsWith("--")) throw new Error(USAGE);
@@ -397,41 +400,19 @@ export function parseAbuseArguments(args: readonly string[]): {
   }
   if (tokens.length > 0) throw new Error(USAGE);
   if (type === "abuse-grant") durationMs ??= 3_600_000;
-  return { socketPath, type, userId, ...(durationMs !== undefined ? { durationMs } : {}) };
+  return {
+    command: "abuse",
+    socketPath,
+    type,
+    userId,
+    ...(durationMs !== undefined ? { durationMs } : {}),
+  };
 }
 
-function printAbuse(snapshot: AbuseSnapshot): void {
-  const time = (at?: number) => (at === undefined ? "permanent" : new Date(at).toISOString());
-  for (const block of snapshot.blocks)
-    console.log(`${block.kind} ${block.userId} until ${time(block.until)}`);
-  for (const grant of snapshot.grants)
-    console.log(`elevated ${grant.userId} until ${time(grant.until)}`);
-  for (const event of snapshot.events)
-    console.log(
-      `[${time(event.lastAt)}] ${event.reason} ${event.user} ${terminalLine(event.conversation)}${event.count > 1 ? ` x${event.count}` : ""}`,
-    );
-  if (snapshot.blocks.length + snapshot.grants.length + snapshot.events.length === 0)
-    console.log("No blocks, grants, or abuse events.");
-}
-
-export function parseDmAuditArguments(args: readonly string[]): {
-  socketPath?: string;
-  oldest: string;
-  recentOnly: boolean;
-  userId?: string;
-  json: boolean;
-} {
-  const tokens = [...args];
-  let socketPath: string | undefined;
-  if (tokens[0] === "--socket") {
-    socketPath = tokens[1];
-    tokens.splice(0, 2);
-    if (!socketPath) throw new Error("--socket requires a path");
-  } else if (tokens[0]?.startsWith("--socket=")) {
-    socketPath = tokens.shift()!.slice(9);
-    if (!socketPath) throw new Error("--socket requires a path");
-  }
-  if (tokens.shift() !== "dm" || tokens.shift() !== "audit") throw new Error(USAGE);
+function parseDmAuditSubcommand(
+  tokens: string[],
+  socketPath?: string,
+): Extract<ParsedCliCommand, { command: "dm-audit" }> {
   let since: string | undefined;
   let userId: string | undefined;
   let json = false;
@@ -466,6 +447,7 @@ export function parseDmAuditArguments(args: readonly string[]): {
   if (sinceMs !== undefined && sinceMs > Date.now())
     throw new Error("--since must not be in the future");
   return {
+    command: "dm-audit",
     socketPath,
     oldest: sinceMs === undefined ? "0" : String(sinceMs / 1_000 - 0.000001),
     recentOnly: sinceMs === undefined,
@@ -474,9 +456,84 @@ export function parseDmAuditArguments(args: readonly string[]): {
   };
 }
 
+export function parseArguments(args: readonly string[]): ParsedCliCommand {
+  const { socketPath, tokens } = extractLeadingSocket(args);
+  if (isHelpTokens(args, tokens)) return { command: "help", socketPath };
+  const [command, ...rest] = tokens;
+  if (!command) throw new Error(USAGE);
+
+  if (command === "identities") return { command: "identities", args: rest, socketPath };
+  if (command === "schedule") return parseScheduleSubcommand(rest, socketPath);
+  if (command === "automation") return parseAutomationSubcommand(rest, socketPath);
+  if (command === "abuse") return parseAbuseSubcommand(rest, socketPath);
+  if (command === "sessions") {
+    if (rest.length > 0) throw new Error(USAGE);
+    return { command: "sessions", socketPath };
+  }
+  if (command === "attach") {
+    let sessionId: string | undefined;
+    let historyLimit: number | undefined;
+    for (let index = 0; index < rest.length; index++) {
+      const value = rest[index]!;
+      if (value === "--no-history") {
+        historyLimit = 0;
+      } else if (value === "--history") {
+        historyLimit = parseHistoryLimit(rest[++index]);
+      } else if (value.startsWith("--history=")) {
+        historyLimit = parseHistoryLimit(value.slice("--history=".length));
+      } else if (value.startsWith("--") || sessionId !== undefined) {
+        throw new Error(USAGE);
+      } else {
+        sessionId = value;
+      }
+    }
+    if (!sessionId) throw new Error(USAGE);
+    return { command: "attach", sessionId, socketPath, historyLimit };
+  }
+  if (command === "channel") {
+    if (rest[0] !== "leave" || rest.length !== 2 || !/^[CG][A-Z0-9]+$/.test(rest[1]!))
+      throw new Error(USAGE);
+    return { command: "leave", channelId: rest[1]!, socketPath };
+  }
+  if (command === "dm") {
+    if (rest[0] === "audit") return parseDmAuditSubcommand(rest.slice(1), socketPath);
+    const userId = rest[0];
+    const text = rest.slice(1).join(" ").trim();
+    if (!userId || !text) throw new Error(USAGE);
+    return { command: "dm", userId, text, socketPath };
+  }
+  throw new Error(USAGE);
+}
+
+function printAbuse(snapshot: AbuseSnapshot): void {
+  const time = (at?: number) => (at === undefined ? "permanent" : new Date(at).toISOString());
+  for (const block of snapshot.blocks)
+    console.log(`${block.kind} ${block.userId} until ${time(block.until)}`);
+  for (const grant of snapshot.grants)
+    console.log(`elevated ${grant.userId} until ${time(grant.until)}`);
+  for (const event of snapshot.events)
+    console.log(
+      `[${time(event.lastAt)}] ${event.reason} ${event.user} ${terminalLine(event.conversation)}${event.count > 1 ? ` x${event.count}` : ""}`,
+    );
+  if (snapshot.blocks.length + snapshot.grants.length + snapshot.events.length === 0)
+    console.log("No blocks, grants, or abuse events.");
+}
+
+function printAutomations(automations: Automation[]): void {
+  if (automations.length === 0) {
+    console.log("No automations.");
+    return;
+  }
+  for (const item of automations) {
+    console.log(
+      `${item.id} ${item.status} ${item.source.kind}:${terminalLine(item.source.id)} ${terminalLine(item.condition.field)}=${terminalLine(item.condition.equals)} ${item.recipientId} next=${item.nextAt} expires=${item.expiresAt}${item.failures > 0 ? ` failures=${item.failures}` : ""}`,
+    );
+  }
+}
+
 export async function auditDms(
   client: LocalClient,
-  options: ReturnType<typeof parseDmAuditArguments>,
+  options: DmAuditOptions,
   print: (line: string) => void = console.log,
 ): Promise<void> {
   let cursor: string | undefined;
@@ -563,110 +620,17 @@ export async function auditDms(
 }
 
 export async function main(args: string[] = process.argv.slice(2)): Promise<void> {
-  if (isHelpRequest(args)) {
+  const parsed = parseArguments(args);
+  if (parsed.command === "help") {
     console.log(HELP);
     return;
   }
-  if (
-    (args[0] === "dm" && args[1] === "audit") ||
-    (args[0] === "--socket" && args[2] === "dm" && args[3] === "audit") ||
-    (args[0]?.startsWith("--socket=") && args[1] === "dm" && args[2] === "audit")
-  ) {
-    const options = parseDmAuditArguments(args);
-    const socketPath =
-      options.socketPath ?? (process.env.SLACK_AGENT_SOCKET_PATH?.trim() || defaultSocketPath());
-    let client: LocalClient;
-    try {
-      client = await LocalClient.connect(socketPath);
-    } catch {
-      throw new Error(`Cannot connect to SlackDeskBot at ${socketPath}`);
-    }
-    try {
-      await auditDms(client, options);
-    } finally {
-      client.close();
-    }
+  if (parsed.command === "identities") {
+    await runIdentityCommand(parsed.args, { botToken: process.env.SLACK_BOT_TOKEN });
     return;
   }
-  if (
-    args[0] === "schedule" ||
-    (args[0] === "--socket" && args[2] === "schedule") ||
-    (args[0]?.startsWith("--socket=") && args[1] === "schedule")
-  ) {
-    const { socketPath: requested, type, id, input } = parseScheduleArguments(args);
-    const socketPath =
-      requested ?? (process.env.SLACK_AGENT_SOCKET_PATH?.trim() || defaultSocketPath());
-    let client: LocalClient;
-    try {
-      client = await LocalClient.connect(socketPath);
-    } catch {
-      throw new Error(`Cannot connect to SlackDeskBot at ${socketPath}`);
-    }
-    try {
-      const result = await client.request(type, { ...(id ? { id } : {}), ...input });
-      if (type === "schedule-list") {
-        for (const item of result as Schedule[])
-          console.log(
-            `${item.id} ${item.status} ${item.nextAt} ${item.userId} ${item.recurrence ? `${item.recurrence.time} ${item.recurrence.timezone} ${item.recurrence.weekdays?.join(",") ?? "daily"}` : "once"} ${terminalLine(item.text)}${item.lastError ? ` [last error: ${terminalLine(item.lastError)}]` : ""}`,
-          );
-      } else if (type === "schedule-cancel") console.log(`Cancelled ${id}`);
-      else {
-        const item = result as Schedule;
-        console.log(`Scheduled ${item.id} for ${item.nextAt}`);
-      }
-    } finally {
-      client.close();
-    }
-    return;
-  }
-  if (
-    args[0] === "abuse" ||
-    (args[0] === "--socket" && args[2] === "abuse") ||
-    (args[0]?.startsWith("--socket=") && args[1] === "abuse")
-  ) {
-    const { socketPath: requested, type, userId, durationMs } = parseAbuseArguments(args);
-    const socketPath =
-      requested ?? (process.env.SLACK_AGENT_SOCKET_PATH?.trim() || defaultSocketPath());
-    let client: LocalClient;
-    try {
-      client = await LocalClient.connect(socketPath);
-    } catch {
-      throw new Error(`Cannot connect to SlackDeskBot at ${socketPath}`);
-    }
-    try {
-      const result = await client.request(type, {
-        ...(userId ? { userId } : {}),
-        ...(durationMs !== undefined ? { durationMs } : {}),
-      });
-      if (type === "abuse-list") printAbuse(result as AbuseSnapshot);
-      else if (type === "abuse-unblock" || type === "abuse-revoke")
-        console.log((result as { removed: boolean }).removed ? `Updated ${userId}` : "No change");
-      else {
-        const until = (result as { until?: number }).until;
-        console.log(
-          `${type === "abuse-block" ? "Blocked" : "Elevated"} ${userId} until ${until === undefined ? "removed" : new Date(until).toISOString()}`,
-        );
-      }
-    } finally {
-      client.close();
-    }
-    return;
-  }
-  if (args[0] === "identities") {
-    await runIdentityCommand(args.slice(1), { botToken: process.env.SLACK_BOT_TOKEN });
-    return;
-  }
-  const {
-    command,
-    sessionId,
-    channelId,
-    userId,
-    text,
-    socketPath: requested,
-    historyLimit,
-  } = parseArguments(args);
   const socketPath =
-    requested ?? (process.env.SLACK_AGENT_SOCKET_PATH?.trim() || defaultSocketPath());
+    parsed.socketPath ?? (process.env.SLACK_AGENT_SOCKET_PATH?.trim() || defaultSocketPath());
   let client: LocalClient;
   try {
     client = await LocalClient.connect(socketPath);
@@ -674,16 +638,60 @@ export async function main(args: string[] = process.argv.slice(2)): Promise<void
     throw new Error(`Cannot connect to SlackDeskBot at ${socketPath}`);
   }
   try {
-    if (command === "sessions") {
+    if (parsed.command === "dm-audit") {
+      await auditDms(client, parsed);
+    } else if (parsed.command === "schedule") {
+      const result = await client.request(parsed.type, {
+        ...(parsed.id ? { id: parsed.id } : {}),
+        ...parsed.input,
+      });
+      if (parsed.type === "schedule-list") {
+        for (const item of result as Schedule[])
+          console.log(
+            `${item.id} ${item.status} ${item.nextAt} ${item.userId} ${item.recurrence ? `${item.recurrence.time} ${item.recurrence.timezone} ${item.recurrence.weekdays?.join(",") ?? "daily"}` : "once"} ${terminalLine(item.text)}${item.lastError ? ` [last error: ${terminalLine(item.lastError)}]` : ""}`,
+          );
+      } else if (parsed.type === "schedule-cancel") console.log(`Cancelled ${parsed.id}`);
+      else {
+        const item = result as Schedule;
+        console.log(`Scheduled ${item.id} for ${item.nextAt}`);
+      }
+    } else if (parsed.command === "automation") {
+      const result = await client.request(parsed.type, parsed.id ? { id: parsed.id } : {});
+      if (parsed.type === "automation-list") printAutomations(result as Automation[]);
+      else if (parsed.type === "automation-cancel") console.log(`Cancelled ${parsed.id}`);
+      else {
+        const item = result as Automation;
+        console.log(`${parsed.type === "automation-pause" ? "Paused" : "Resumed"} ${item.id}`);
+      }
+    } else if (parsed.command === "abuse") {
+      const result = await client.request(parsed.type, {
+        ...(parsed.userId ? { userId: parsed.userId } : {}),
+        ...(parsed.durationMs !== undefined ? { durationMs: parsed.durationMs } : {}),
+      });
+      if (parsed.type === "abuse-list") printAbuse(result as AbuseSnapshot);
+      else if (parsed.type === "abuse-unblock" || parsed.type === "abuse-revoke")
+        console.log(
+          (result as { removed: boolean }).removed ? `Updated ${parsed.userId}` : "No change",
+        );
+      else {
+        const until = (result as { until?: number }).until;
+        console.log(
+          `${parsed.type === "abuse-block" ? "Blocked" : "Elevated"} ${parsed.userId} until ${until === undefined ? "removed" : new Date(until).toISOString()}`,
+        );
+      }
+    } else if (parsed.command === "sessions") {
       printSessions((await client.request("list")) as ConversationSummary[]);
-    } else if (command === "leave") {
-      await client.request("channel-leave", { channel: channelId });
-      console.log(`Left channel ${channelId}`);
-    } else if (command === "dm") {
-      const receipt = (await client.request("dm", { userId, text })) as DirectMessageReceipt;
+    } else if (parsed.command === "leave") {
+      await client.request("channel-leave", { channel: parsed.channelId });
+      console.log(`Left channel ${parsed.channelId}`);
+    } else if (parsed.command === "dm") {
+      const receipt = (await client.request("dm", {
+        userId: parsed.userId,
+        text: parsed.text,
+      })) as DirectMessageReceipt;
       console.log(`Sent to ${terminalLine(receipt.recipientName)} (${receipt.recipientId})`);
     } else {
-      await attach(client, sessionId!, historyLimit);
+      await attach(client, parsed.sessionId, parsed.historyLimit);
     }
   } finally {
     client.close();

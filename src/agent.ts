@@ -38,6 +38,7 @@ export interface DirectMessageReceipt {
 
 import type { ScheduleActions } from "./schedule-tool.ts";
 import type { AutomationActions } from "./automation-tool.ts";
+import { LOCAL_OPERATOR_ID } from "./local-protocol.ts";
 
 export interface AgentConversationContext {
   schedules?: ScheduleActions;
@@ -510,6 +511,7 @@ export class QueuedAgentBackend implements CancellableAgentBackend {
   }
 
   private consumeRateLimit(requesterId: string): boolean {
+    if (requesterId === LOCAL_OPERATOR_ID) return true;
     const now = Date.now();
     const existing = this.rateBuckets.get(requesterId);
     const elapsed = existing ? now - existing.updatedAt : 0;

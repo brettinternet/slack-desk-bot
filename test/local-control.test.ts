@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { lstat, mkdtemp, rmdir } from "node:fs/promises";
+import { lstat, mkdtemp, rm } from "node:fs/promises";
 import { createConnection, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { QueuedAgentBackend, type AgentBackend, type QueueLimits } from "../src/agent.ts";
 import { ConversationCoordinator } from "../src/conversation-coordinator.ts";
+import { AutomationService } from "../src/automations.ts";
+import { LocalClient } from "../src/local-client.ts";
 import { LocalControlServer, MAX_LOCAL_FRAME_BYTES } from "../src/local-control.ts";
 import { ScheduleService } from "../src/schedules.ts";
 
@@ -23,7 +25,7 @@ const directories: string[] = [];
 afterEach(async () => {
   for (const directory of directories.splice(0)) {
     try {
-      await rmdir(directory);
+      await rm(directory, { recursive: true, force: true });
     } catch {}
   }
 });
@@ -190,6 +192,11 @@ describe("local conversation control", () => {
       requesterKind: "operator",
       promptExcerpt: "from terminal",
     });
+    expect((await client.event("warning")).event).toEqual({
+      type: "warning",
+      conversationId: "C123:100.1",
+      error: "Failed to publish operator exchange to Slack: Slack delivery unavailable",
+    });
     expect((await client.response("run")).result).toEqual({ response: "answer:from terminal" });
     expect(calls).toEqual([`from Slack\n${"x".repeat(220)}`, "from terminal"]);
     expect(exchanges).toEqual([
@@ -207,10 +214,16 @@ describe("local conversation control", () => {
 
   test("supports status, operator cancellation, disconnect, and reconnect", async () => {
     const path = await socketPath();
-    const { coordinator } = fixture(
-      ({ signal }) =>
-        new Promise((_, reject) => signal?.addEventListener("abort", () => reject(signal.reason))),
-    );
+    const { coordinator } = fixture(({ prompt, signal }) => {
+      if (prompt === "boom") return Promise.reject(new Error("backend exploded"));
+      return new Promise((_, reject) =>
+        signal?.addEventListener("abort", () => reject(signal.reason)),
+      );
+    });
+    const exchanges: unknown[] = [];
+    coordinator.onOperatorExchange((exchange) => {
+      exchanges.push(exchange);
+    });
     const server = new LocalControlServer({ socketPath: path, coordinator });
     await server.start();
     let client = await ProtocolClient.connect(path);
@@ -221,6 +234,16 @@ describe("local conversation control", () => {
     client.send("cancel", "cancel");
     expect((await client.response("cancel")).result).toEqual({ cancelled: true });
     expect((await client.response("run")).ok).toBe(false);
+    expect(exchanges).toEqual([]);
+    client.send("run", "fail", { prompt: "boom" });
+    expect((await client.response("fail")).ok).toBe(false);
+    expect(exchanges).toEqual([
+      {
+        conversationId: "C123:100.1",
+        prompt: "boom",
+        response: "The local operator request failed.",
+      },
+    ]);
     client.socket.destroy();
 
     client = await ProtocolClient.connect(path);
@@ -395,6 +418,131 @@ describe("local conversation control", () => {
     client.socket.destroy();
     await server.stop();
     coordinator.dispose();
+  });
+
+  test("manages persisted automations from the local socket without attaching", async () => {
+    const path = await socketPath();
+    const automations = new AutomationService(
+      join(dirname(path), "automations.json"),
+      {
+        "linear-issue": {
+          fields: ["status"],
+          validId: () => true,
+          read: async () => ({
+            fields: { status: "In Progress" },
+            url: "https://linear.app/ENG-1",
+          }),
+        },
+      },
+      async () => {},
+    );
+    const { automation } = await automations.create(
+      {
+        source: { kind: "linear-issue", id: "ENG-1" },
+        condition: { field: "status", equals: "Done" },
+      },
+      "U0ALICE",
+    );
+    const { coordinator } = fixture();
+    const server = new LocalControlServer({ socketPath: path, coordinator, automations });
+    await server.start();
+    const client = await LocalClient.connect(path);
+    try {
+      const listed = (await client.request("automation-list")) as Array<{
+        id: string;
+        status: string;
+      }>;
+      expect(listed).toHaveLength(1);
+      expect(listed[0]).toMatchObject({ id: automation!.id, status: "active" });
+
+      const paused = (await client.request("automation-pause", { id: automation!.id })) as {
+        id: string;
+        status: string;
+      };
+      expect(paused.status).toBe("paused");
+
+      const resumed = (await client.request("automation-resume", { id: automation!.id })) as {
+        id: string;
+        status: string;
+      };
+      expect(resumed.status).toBe("active");
+
+      expect(await client.request("automation-cancel", { id: automation!.id })).toEqual({
+        cancelled: automation!.id,
+      });
+      expect(await client.request("automation-list")).toEqual([]);
+    } finally {
+      client.close();
+      await server.stop();
+      await automations.stop();
+      coordinator.dispose();
+    }
+  });
+
+  test("handles list and attach responses exceeding 256 KiB and reports configured LocalClient timeout", async () => {
+    const path = await socketPath();
+    const summaries = Array.from({ length: 120 }, (_, index) => ({
+      conversationId: `C123:${index}.1`,
+      sessionId: `sess-${String(index).padStart(4, "0")}-full-id`,
+      state: "idle" as const,
+      lastActiveAt: 1_700_000_000_000 + index,
+    }));
+    const backend: AgentBackend = {
+      hasConversation: async () => true,
+      listConversations: async () => summaries,
+      run: async () => "ok",
+      dispose: () => {},
+    };
+    const coordinator = new ConversationCoordinator(new QueuedAgentBackend(backend, limits));
+    const largeText = "a".repeat(3_500);
+    const inspector = {
+      inspectConversation: async (conversationId: string, historyLimit: number) => ({
+        label: `#engineering / ${conversationId} ${"b".repeat(2_400)}`,
+        participants: [{ id: "U123", name: "Jane" }],
+        history: Array.from({ length: historyLimit }, (_, index) => ({
+          timestamp: 1_700_000_000_000 + index,
+          authorName: "Jane",
+          kind: "user" as const,
+          text: `msg-${index}: ${largeText}`,
+        })),
+      }),
+    };
+    const server = new LocalControlServer({
+      socketPath: path,
+      coordinator,
+      inspector,
+      findPeople: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        return [];
+      },
+    });
+    await server.start();
+    const client = await LocalClient.connect(path);
+    try {
+      const listed = (await client.request("list")) as Array<{ conversationId: string }>;
+      expect(Buffer.byteLength(JSON.stringify(listed))).toBeGreaterThan(256 * 1024);
+      expect(listed).toHaveLength(120);
+
+      const attached = (await client.request("attach", {
+        sessionId: "sess-0000",
+        historyLimit: 100,
+      })) as { details: { history: unknown[] } };
+      expect(Buffer.byteLength(JSON.stringify(attached))).toBeGreaterThan(256 * 1024);
+      expect(attached.details.history).toHaveLength(100);
+    } finally {
+      client.close();
+    }
+
+    const timedClient = await LocalClient.connect(path, 25);
+    try {
+      await expect(timedClient.request("find-people", { query: "Bob" })).rejects.toThrow(
+        "SlackDeskBot did not respond in 25 ms",
+      );
+    } finally {
+      timedClient.close();
+      await server.stop();
+      coordinator.dispose();
+    }
   });
 
   test("rejects malformed, oversized, unauthorized, and colliding clients", async () => {

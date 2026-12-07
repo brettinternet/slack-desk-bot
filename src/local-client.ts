@@ -4,9 +4,18 @@ import type { ConversationEvent } from "./conversation-coordinator.ts";
 import {
   isLocalServerMessage,
   LOCAL_PROTOCOL_VERSION,
-  MAX_LOCAL_FRAME_BYTES,
+  MAX_LOCAL_RESPONSE_BYTES,
   type LocalRequestType,
 } from "./local-protocol.ts";
+
+function formatTimeout(timeoutMs: number): string {
+  if (timeoutMs < 1_000) return `${timeoutMs} ms`;
+  const seconds = timeoutMs / 1_000;
+  const formatted = Number.isInteger(seconds)
+    ? String(seconds)
+    : String(Number(seconds.toFixed(1)));
+  return `${formatted} ${seconds === 1 ? "second" : "seconds"}`;
+}
 
 /** Client for the owner-only local control socket, shared by the CLI and MCP adapter. */
 export class LocalClient {
@@ -29,7 +38,7 @@ export class LocalClient {
       const socket = createConnection(socketPath);
       if (timeoutMs) {
         socket.setTimeout(timeoutMs, () =>
-          socket.destroy(new Error("SlackDeskBot did not respond in 30 seconds")),
+          socket.destroy(new Error(`SlackDeskBot did not respond in ${formatTimeout(timeoutMs)}`)),
         );
       }
       socket.once("connect", () => {
@@ -60,7 +69,7 @@ export class LocalClient {
     while ((newline = this.buffer.indexOf("\n")) >= 0) {
       const line = this.buffer.slice(0, newline);
       this.buffer = this.buffer.slice(newline + 1);
-      if (Buffer.byteLength(line) > MAX_LOCAL_FRAME_BYTES * 4) {
+      if (Buffer.byteLength(line) > MAX_LOCAL_RESPONSE_BYTES) {
         this.socket.destroy(new Error("Local response exceeds maximum size"));
         return;
       }
@@ -84,7 +93,7 @@ export class LocalClient {
       if (message.ok) pending.resolve(message.result);
       else pending.reject(new Error(message.error ?? "Local control request failed"));
     }
-    if (Buffer.byteLength(this.buffer) > MAX_LOCAL_FRAME_BYTES * 4) {
+    if (Buffer.byteLength(this.buffer) > MAX_LOCAL_RESPONSE_BYTES) {
       this.socket.destroy(new Error("Local response exceeds maximum size"));
     }
   }

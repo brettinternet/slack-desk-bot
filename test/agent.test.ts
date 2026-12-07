@@ -14,6 +14,7 @@ import {
   type ToolUseKind,
   type TurnBudget,
 } from "../src/agent.ts";
+import { LOCAL_OPERATOR_ID } from "../src/local-protocol.ts";
 
 function deferred<T = string>() {
   let resolve!: (value: T) => void;
@@ -548,6 +549,27 @@ describe("QueuedAgentBackend", () => {
       budget: { ...budget, maxOutputCharacters: 100, wallTimeMs: 10 },
     });
     await expect(timed).rejects.toBeInstanceOf(AgentTimeoutError);
+    queued.dispose();
+  });
+
+  test("exempts LOCAL_OPERATOR_ID from user rate limits", async () => {
+    const backend: AgentBackend = {
+      run: async ({ prompt }) => `ok:${prompt}`,
+      dispose: () => {},
+    };
+    const queued = new QueuedAgentBackend(
+      backend,
+      limits({ rateLimitBurst: 1, rateLimitRefillMs: 60_000 }),
+    );
+
+    expect(await queued.run(request("thread", "u1", "U0USER"))).toBe("ok:u1");
+    await expect(queued.run(request("thread", "u2", "U0USER"))).rejects.toBeInstanceOf(
+      RateLimitError,
+    );
+
+    for (const prompt of ["op1", "op2", "op3"]) {
+      expect(await queued.run(request("thread", prompt, LOCAL_OPERATOR_ID))).toBe(`ok:${prompt}`);
+    }
     queued.dispose();
   });
 });

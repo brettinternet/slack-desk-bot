@@ -82,6 +82,7 @@ interface ApplicationDependencies {
     auditDmMessages?: (query: DmAuditQuery) => Promise<DmAuditMessagesPage>;
     findPeople?: (query: string) => Promise<PersonMatch[]>;
     schedules: ScheduleService;
+    automations?: AutomationService;
     abuse: AbuseGate;
   }) => LocalControlLifecycle;
 }
@@ -240,6 +241,7 @@ export async function startApplication(
       socketPath: config.socketPath,
       coordinator: agent,
       schedules,
+      ...(automations ? { automations } : {}),
       abuse,
       findPeople: lookup,
       ...(slack.inspectConversation
