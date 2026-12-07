@@ -18,7 +18,8 @@ LABEL org.opencontainers.image.title="SlackDeskBot" \
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
     apt-get update \
-    && apt-get install --no-install-recommends --yes ca-certificates git gh \
+    && apt-get install --no-install-recommends --yes ca-certificates git gh ripgrep fd-find \
+    && ln -s /usr/bin/fdfind /usr/local/bin/fd \
     && apt-get clean \
     && mkdir -p /config/pi-agent /var/lib/slack-desk/sessions /workspace \
     && chown -R bun:bun /config/pi-agent /var/lib/slack-desk /workspace
@@ -39,9 +40,8 @@ ENV NODE_ENV=production \
     SLACK_AGENT_SESSION_DIR=/var/lib/slack-desk/sessions \
     SLACK_AGENT_SOCKET_PATH=/var/lib/slack-desk/control.sock
 
-RUN bun -e "await import('./src/index.ts')"
-
 USER bun
+RUN bun -e "await import('./src/index.ts')"
 EXPOSE 3210
 STOPSIGNAL SIGTERM
 HEALTHCHECK --interval=30s --timeout=3s --start-period=30s --retries=3 \

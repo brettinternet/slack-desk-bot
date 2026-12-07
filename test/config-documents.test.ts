@@ -38,8 +38,12 @@ describe("configuration documents", () => {
     const dockerfile = await readFile("Dockerfile", "utf8");
     expect(dockerfile).toContain("FROM oven/bun:1.4.4-slim");
     expect(dockerfile).toContain("bun install --frozen-lockfile --production");
-    expect(dockerfile).toContain("ca-certificates git gh");
-    expect(dockerfile).toContain("USER bun");
+    expect(dockerfile).toContain("ca-certificates git gh ripgrep fd-find");
+    expect(dockerfile).toContain("ln -s /usr/bin/fdfind /usr/local/bin/fd");
+    const userBunIndex = dockerfile.indexOf("USER bun");
+    const importCheckIndex = dockerfile.indexOf("RUN bun -e \"await import('./src/index.ts')\"");
+    expect(userBunIndex).toBeGreaterThan(-1);
+    expect(importCheckIndex).toBeGreaterThan(userBunIndex);
     expect(dockerfile).toContain('CMD ["bun", "src/healthcheck.ts"]');
   });
 
@@ -58,7 +62,45 @@ describe("configuration documents", () => {
       SLACK_AGENT_CWD: "/workspace",
       PI_CODING_AGENT_DIR: "/config/pi-agent",
       SLACK_AGENT_SESSION_DIR: "/var/lib/slack-desk/sessions",
+      SLACK_AGENT_INSTRUCTIONS: "${SLACK_AGENT_INSTRUCTIONS:-}",
+      SLACK_AGENT_INSTRUCTIONS_FILE: "${SLACK_AGENT_INSTRUCTIONS_FILE:-}",
+      SLACK_AGENT_MAX_ACTIVE_SESSIONS: "${SLACK_AGENT_MAX_ACTIVE_SESSIONS:-}",
+      SLACK_AGENT_SESSION_IDLE_MS: "${SLACK_AGENT_SESSION_IDLE_MS:-}",
+      SLACK_AGENT_TIMEOUT_MS: "${SLACK_AGENT_TIMEOUT_MS:-}",
+      SLACK_AGENT_QUEUE_WAIT_MS: "${SLACK_AGENT_QUEUE_WAIT_MS:-}",
+      SLACK_AGENT_MAX_QUEUE_PER_CONVERSATION: "${SLACK_AGENT_MAX_QUEUE_PER_CONVERSATION:-}",
+      SLACK_AGENT_MAX_CONCURRENT_CONVERSATIONS: "${SLACK_AGENT_MAX_CONCURRENT_CONVERSATIONS:-}",
+      SLACK_AGENT_MAX_GLOBAL_QUEUE: "${SLACK_AGENT_MAX_GLOBAL_QUEUE:-}",
+      SLACK_AGENT_MAX_PENDING_PER_USER: "${SLACK_AGENT_MAX_PENDING_PER_USER:-}",
+      SLACK_AGENT_RATE_LIMIT_BURST: "${SLACK_AGENT_RATE_LIMIT_BURST:-}",
+      SLACK_AGENT_RATE_LIMIT_REFILL_MS: "${SLACK_AGENT_RATE_LIMIT_REFILL_MS:-}",
     });
+
+    const requiredValues: Record<string, string> = {
+      SLACK_BOT_TOKEN: "xoxb-example",
+      SLACK_APP_TOKEN: "xapp-example",
+      SLACK_ALLOWED_USER_IDS: "U01234567",
+    };
+    const resolvedEnv: NodeJS.ProcessEnv = {};
+    for (const [key, rawValue] of Object.entries(agent.environment as Record<string, unknown>)) {
+      const text = String(rawValue);
+      const match = text.match(/^\$\{([A-Z0-9_]+)(?::([?-])(.*))?\}$/);
+      if (!match) {
+        resolvedEnv[key] = text;
+        continue;
+      }
+      const [, name, operator, fallback = ""] = match;
+      if (operator === "?") {
+        resolvedEnv[key] = requiredValues[name!];
+      } else {
+        resolvedEnv[key] = fallback;
+      }
+    }
+    resolvedEnv.SLACK_AGENT_CWD = process.cwd();
+    const config = loadConfig(resolvedEnv);
+    expect(config.instructions).toBeUndefined();
+    expect(config.queueLimits.timeoutMs).toBe(300_000);
+
     expect(agent.volumes).toHaveLength(3);
     expect(agent.volumes[1]).not.toHaveProperty("read_only");
   });
