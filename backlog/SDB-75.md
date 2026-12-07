@@ -6,7 +6,7 @@ priority: medium
 labels: [performance, reliability]
 blocked_by: [SDB-61]
 created: 2026-12-07T17:22:59Z
-updated: 2026-12-07T17:39:30Z
+updated: 2026-12-07T17:47:01Z
 ---
 
 `ScheduleService` and `AutomationService` have synchronous event-loop stalls, unbounded state growth, excessive disk writes, and shutdown timeouts:
@@ -27,8 +27,13 @@ Scope:
 
 ## Acceptance criteria
 
-- [ ] nextOccurrence() computes daily and weekly occurrences (including spring-forward and fall-back DST transitions across IANA time zones) in O(days) (<=8 date evaluations) rather than iterating minute-by-minute.
-- [ ] Completed/failed schedules and completed automations are pruned under a bounded retention policy so state files do not grow without limit.
-- [ ] AutomationSource.read() accepts an AbortSignal and AutomationService.stop() aborts in-flight Linear/GitHub polls so shutdown completes well within SHUTDOWN_TIMEOUT_MS (15s).
-- [ ] AutomationService trims condition.equals before persisting and avoids redundant synchronous disk writes per tick while preserving crash-safe at-most-once notification claims.
-- [ ] Unit tests in schedules, automations, and github-automations pass alongside task check and task test.
+- [x] nextOccurrence() computes daily and weekly occurrences (including spring-forward and fall-back DST transitions across IANA time zones) in O(days) (<=8 date evaluations) rather than iterating minute-by-minute.
+      Evidence: Rewrote nextOccurrence() in src/schedules.ts to advance day-by-day (<=8 calendar days) using UTC offset bracketing and round-trip local wall-clock verification; verified spring-forward, fall-back, 30m DST, 45m offset, midnight, and <=8 formatToParts calls in test/schedules.test.ts.
+- [x] Completed/failed schedules and completed automations are pruned under a bounded retention policy so state files do not grow without limit.
+      Evidence: Added 7-day retention window and 200-item terminal cap pruning on load and save in ScheduleService (completed/failed) and AutomationService (completed); verified in test/schedules.test.ts and test/automations.test.ts.
+- [x] AutomationSource.read() accepts an AbortSignal and AutomationService.stop() aborts in-flight Linear/GitHub polls so shutdown completes well within SHUTDOWN_TIMEOUT_MS (15s).
+      Evidence: Added optional AbortSignal to AutomationSource.read(), AutomationService.create()/dispatch(), slackAutomationTool, SlackAgent wiring, linearIssueSource, githubSources, and GitHubLookup.get(); AutomationService.stop() aborts in-flight polls immediately without counting failures; verified in test/automations.test.ts and test/github-automations.test.ts.
+- [x] AutomationService trims condition.equals before persisting and avoids redundant synchronous disk writes per tick while preserving crash-safe at-most-once notification claims.
+      Evidence: AutomationService.create() trims condition.equals before validation, comparison, and persistence; dispatch() coalesces non-notifying tick updates to a single save() while persisting completed/errorNotified claims before send() with rollback on save failure; verified in test/automations.test.ts.
+- [x] Unit tests in schedules, automations, and github-automations pass alongside task check and task test.
+      Evidence: Focused suites (33 pass across test/schedules.test.ts, test/automations.test.ts, test/github-automations.test.ts), task check (tsc --noEmit + prettier), task check:staged, and task test (399 pass, 0 fail across 33 files) all pass.

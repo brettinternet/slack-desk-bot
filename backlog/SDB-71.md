@@ -5,7 +5,7 @@ status: in-progress
 priority: high
 labels: [reliability, slack]
 created: 2026-12-07T17:22:07Z
-updated: 2026-12-07T17:38:37Z
+updated: 2026-12-07T17:46:33Z
 ---
 
 Several edge cases in Slack event handling, catch-up reconciliation, and Pi session listing cause dropped messages, false auto-replies, or silent auth failures:
@@ -32,8 +32,13 @@ Scope:
 
 ## Acceptance criteria
 
-- [ ] Catch-up does not advance markReconciled past uninspected targets beyond maxHistoryRequests, catches unanswered DM/thread requests followed by non-request chatter, catches @bot channel mentions that received human thread replies while offline, and dispatches missed turns without blocking sequentially on each full LLM run.
-- [ ] awaitsThreadReply() returns false for trailing paragraphs whose only '?' appears inside a URL query string or inline/fenced code block, while still matching real questions.
-- [ ] Unauthorized DM senders receive the standard one-time denial + :no_entry: reaction + unauthorized structured log, while unauthorized non-mention channel thread messages remain silent.
-- [ ] chatOperation caps retry-after delays and stops cleanly during shutdown.
-- [ ] PiBackend.listConversations() skips failed cached session promises without failing all conversations, and PiBackend.reset() does not leak fresh sessions if archiving the previous file fails; task check + task test pass.
+- [x] Catch-up does not advance markReconciled past uninspected targets beyond maxHistoryRequests, catches unanswered DM/thread requests followed by non-request chatter, catches @bot channel mentions that received human thread replies while offline, and dispatches missed turns without blocking sequentially on each full LLM run.
+      Evidence: Updated reconcileMissedMessages/catchUpCandidate in src/slack.ts to stop advancing markReconciled when maxHistoryRequests is reached, filter DM/thread candidates before picking the latest unanswered message, inspect threaded @bot mentions for bot replies, and dispatch caught-up turns concurrently. Verified by test/slack.test.ts catch-up tests.
+- [x] awaitsThreadReply() returns false for trailing paragraphs whose only '?' appears inside a URL query string or inline/fenced code block, while still matching real questions.
+      Evidence: Updated awaitsThreadReply() in src/messages.ts to strip fenced code blocks, inline code, and URLs before testing for '?' or reply-handing phrases. Verified in test/messages.test.ts.
+- [x] Unauthorized DM senders receive the standard one-time denial + :no_entry: reaction + unauthorized structured log, while unauthorized non-mention channel thread messages remain silent.
+      Evidence: Updated registerMessageHandler() in src/slack.ts to call acceptEvent() + deny() for unauthorized DMs while keeping unauthorized non-mention channel thread messages silent. Verified in test/slack.test.ts.
+- [x] chatOperation caps retry-after delays and stops cleanly during shutdown.
+      Evidence: Updated chatOperation() and stop() in src/slack.ts to cap retry-after sleep at 60s and abort retry timers cleanly on shutdown via stopController. Verified in test/slack.test.ts.
+- [x] PiBackend.listConversations() skips failed cached session promises without failing all conversations, and PiBackend.reset() does not leak fresh sessions if archiving the previous file fails; task check + task test pass.
+      Evidence: Updated PiBackend.listConversations() to skip rejected entry.ready promises and PiBackend.reset() to dispose fresh on archive/index errors in src/pi-backend.ts. Verified in test/pi-backend.test.ts; task check and task test (395 pass, 0 fail) pass.
