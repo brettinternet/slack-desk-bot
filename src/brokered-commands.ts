@@ -21,6 +21,7 @@ import {
   truncateHead,
   type InlineExtension,
 } from "@earendil-works/pi-coding-agent";
+import { signalProcessTree, terminateProcessTree } from "./cli-process.ts";
 import type { GitSlackIdentityResolver } from "./git-slack-identities.ts";
 import { isPathInWorkspace, isSensitiveWorkspacePath } from "./workspace-policy.ts";
 
@@ -179,12 +180,13 @@ export function executeBrokeredCommand(
       cwd: spec.cwd,
       env: commandEnvironment(),
       stdio: ["ignore", "pipe", "pipe"],
+      detached: true,
     });
     let stdout: Buffer<ArrayBufferLike> = Buffer.alloc(0);
     let stderr: Buffer<ArrayBufferLike> = Buffer.alloc(0);
     let outputExceeded = false;
     let timedOut = false;
-    let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
+    let clearForceKill: (() => void) | undefined;
 
     const append = (
       current: Buffer<ArrayBufferLike>,
@@ -193,12 +195,12 @@ export function executeBrokeredCommand(
       const remaining = MAX_CAPTURE_BYTES - current.length;
       if (remaining <= 0) {
         outputExceeded = true;
-        child.kill("SIGKILL");
+        signalProcessTree(child, "SIGKILL");
         return current;
       }
       if (chunk.length > remaining) {
         outputExceeded = true;
-        child.kill("SIGKILL");
+        signalProcessTree(child, "SIGKILL");
       }
       return Buffer.concat([current, chunk.subarray(0, remaining)]);
     };
@@ -210,23 +212,26 @@ export function executeBrokeredCommand(
     });
 
     const stop = () => {
-      if (child.exitCode !== null || child.signalCode !== null) return;
-      child.kill("SIGTERM");
-      forceKillTimer ??= setTimeout(() => child.kill("SIGKILL"), FORCE_KILL_DELAY_MS);
-      forceKillTimer.unref();
+      clearForceKill ??= terminateProcessTree(child, FORCE_KILL_DELAY_MS);
     };
     const abort = () => stop();
     signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) abort();
     const timeout = setTimeout(() => {
       timedOut = true;
       stop();
     }, spec.timeoutMs ?? COMMAND_TIMEOUT_MS);
     timeout.unref();
 
-    child.once("error", rejectCommand);
+    child.once("error", (error) => {
+      clearTimeout(timeout);
+      clearForceKill?.();
+      signal?.removeEventListener("abort", abort);
+      rejectCommand(error);
+    });
     child.once("close", (code, exitSignal) => {
       clearTimeout(timeout);
-      if (forceKillTimer) clearTimeout(forceKillTimer);
+      clearForceKill?.();
       signal?.removeEventListener("abort", abort);
       if (signal?.aborted) {
         rejectCommand(new Error("Brokered command was cancelled"));

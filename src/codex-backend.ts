@@ -4,7 +4,7 @@ import { chmodSync, mkdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { prepareTextPrompt } from "./agent-prompt.ts";
-import { runSandboxedJsonl } from "./cli-process.ts";
+import { runSandboxedJsonl, terminateProcessTree } from "./cli-process.ts";
 import { ConversationStore } from "./conversation-store.ts";
 import { resolveBackendServiceDir, seatbeltProfile, writeVerifiedPolicyFile } from "./seatbelt.ts";
 import type {
@@ -309,9 +309,7 @@ export class CodexBackend implements AgentBackend {
     if (this.disposed) return;
     this.disposed = true;
     for (const { process } of this.active.values()) {
-      process.kill("SIGTERM");
-      const forceKill = setTimeout(() => process.kill("SIGKILL"), 5_000);
-      forceKill.unref();
+      terminateProcessTree(process);
     }
   }
 

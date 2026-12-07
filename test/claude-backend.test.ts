@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import {
   existsSync,
@@ -346,6 +347,72 @@ describe("Claude sessions and stream output", () => {
     } finally {
       item.backend.dispose();
       rmSync(item.root, { recursive: true, force: true });
+    }
+  });
+
+  test("dispose terminates both the active child and its spawned descendants", async () => {
+    const root = mkdtempSync(join(tmpdir(), "slack-desk-claude-tree-"));
+    const workspace = join(root, "workspace");
+    const home = join(root, "home");
+    mkdirSync(workspace);
+    mkdirSync(home);
+    const pidFile = join(root, "descendant.pid");
+    let descendantPid: number | undefined;
+    const claude = new ClaudeBackend(workspace, {
+      executable: "/usr/bin/true",
+      home,
+      platform: "darwin",
+      systemPromptSupported: true,
+      spawnProcess: ((_command, _args, options) =>
+        spawn("/bin/sh", ["-c", '/bin/sleep 30 & echo $! > "$1"; wait', "--", pidFile], {
+          cwd: root,
+          stdio: ["pipe", "pipe", "pipe"],
+          detached: options?.detached,
+        })) as typeof spawn,
+    });
+    try {
+      const pending = claude.run({
+        conversationId: "C-tree",
+        requesterId: "U-tree",
+        prompt: "wait",
+      });
+      const deadline = Date.now() + 2_000;
+      while (Date.now() < deadline) {
+        try {
+          const parsed = Number.parseInt(readFileSync(pidFile, "utf8").trim(), 10);
+          if (Number.isSafeInteger(parsed) && parsed > 0) {
+            descendantPid = parsed;
+            break;
+          }
+        } catch {}
+        await Bun.sleep(10);
+      }
+      expect(descendantPid).toBeGreaterThan(0);
+      claude.dispose();
+      await expect(pending).rejects.toThrow();
+
+      let dead = false;
+      const exitDeadline = Date.now() + 2_000;
+      while (Date.now() < exitDeadline) {
+        try {
+          process.kill(descendantPid!, 0);
+          await Bun.sleep(10);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ESRCH") {
+            dead = true;
+            break;
+          }
+        }
+      }
+      expect(dead).toBe(true);
+    } finally {
+      if (descendantPid) {
+        try {
+          process.kill(descendantPid, "SIGKILL");
+        } catch {}
+      }
+      claude.dispose();
+      rmSync(root, { recursive: true, force: true });
     }
   });
 

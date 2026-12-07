@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -239,6 +240,68 @@ describe("Codex sessions", () => {
       await expect(second).rejects.toThrow();
     } finally {
       rmSync(first.home, { recursive: true, force: true });
+    }
+  });
+
+  test("dispose terminates both the active child and its spawned descendants", async () => {
+    const home = mkdtempSync(join(tmpdir(), "slack-desk-codex-tree-"));
+    const pidFile = join(home, "descendant.pid");
+    let descendantPid: number | undefined;
+    const backend = new CodexBackend(process.cwd(), {
+      executable: "/usr/bin/true",
+      home,
+      platform: "darwin",
+      systemPromptSupported: true,
+      spawnProcess: ((_command, _args, options) =>
+        spawn("/bin/sh", ["-c", '/bin/sleep 30 & echo $! > "$1"; wait', "--", pidFile], {
+          cwd: home,
+          stdio: ["pipe", "pipe", "pipe"],
+          detached: options?.detached,
+        })) as typeof spawn,
+    });
+    try {
+      const pending = backend.run({
+        conversationId: "C-tree",
+        requesterId: "U-tree",
+        prompt: "wait",
+      });
+      const deadline = Date.now() + 2_000;
+      while (Date.now() < deadline) {
+        try {
+          const parsed = Number.parseInt(readFileSync(pidFile, "utf8").trim(), 10);
+          if (Number.isSafeInteger(parsed) && parsed > 0) {
+            descendantPid = parsed;
+            break;
+          }
+        } catch {}
+        await Bun.sleep(10);
+      }
+      expect(descendantPid).toBeGreaterThan(0);
+      backend.dispose();
+      await expect(pending).rejects.toThrow();
+
+      let dead = false;
+      const exitDeadline = Date.now() + 2_000;
+      while (Date.now() < exitDeadline) {
+        try {
+          process.kill(descendantPid!, 0);
+          await Bun.sleep(10);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ESRCH") {
+            dead = true;
+            break;
+          }
+        }
+      }
+      expect(dead).toBe(true);
+    } finally {
+      if (descendantPid) {
+        try {
+          process.kill(descendantPid, "SIGKILL");
+        } catch {}
+      }
+      backend.dispose();
+      rmSync(home, { recursive: true, force: true });
     }
   });
 });

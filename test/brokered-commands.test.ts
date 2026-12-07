@@ -1,6 +1,14 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GitSlackIdentityResolver } from "../src/git-slack-identities.ts";
@@ -14,12 +22,52 @@ import {
 } from "../src/brokered-commands.ts";
 
 const temporaryDirectories: string[] = [];
+const cleanupPids = new Set<number>();
 
 afterEach(() => {
+  for (const pid of cleanupPids) {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {}
+  }
+  cleanupPids.clear();
   for (const directory of temporaryDirectories.splice(0)) {
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+async function waitForPidFile(pidFile: string, timeoutMs = 2_000): Promise<number> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const parsed = Number.parseInt(readFileSync(pidFile, "utf8").trim(), 10);
+      if (Number.isSafeInteger(parsed) && parsed > 0) {
+        cleanupPids.add(parsed);
+        return parsed;
+      }
+    } catch {}
+    await Bun.sleep(10);
+  }
+  throw new Error(`Timed out waiting for PID file ${pidFile}`);
+}
+
+async function waitForProcessExit(pid: number, timeoutMs = 2_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isPidAlive(pid)) return true;
+    await Bun.sleep(10);
+  }
+  return !isPidAlive(pid);
+}
 
 function temporaryWorkspace(): string {
   const workspace = mkdtempSync(join(tmpdir(), "slack-brokered-"));
@@ -116,6 +164,41 @@ describe("brokered command process", () => {
         cwd: workspace,
       }),
     ).rejects.toThrow("capture limit");
+  });
+
+  test("terminates both child and descendant processes on timeout and abort", async () => {
+    const workspace = temporaryWorkspace();
+
+    // Timeout case
+    const timeoutPidFile = join(workspace, "timeout-descendant.pid");
+    const timedOut = executeBrokeredCommand({
+      executable: "/bin/sh",
+      arguments: ["-c", '/bin/sleep 30 & echo $! > "$1"; wait', "--", timeoutPidFile],
+      cwd: workspace,
+      timeoutMs: 150,
+    });
+    const timeoutDescendantPid = await waitForPidFile(timeoutPidFile);
+    expect(isPidAlive(timeoutDescendantPid)).toBe(true);
+    await expect(timedOut).rejects.toThrow("timed out");
+    expect(await waitForProcessExit(timeoutDescendantPid)).toBe(true);
+
+    // Abort case
+    const abortPidFile = join(workspace, "abort-descendant.pid");
+    const controller = new AbortController();
+    const aborted = executeBrokeredCommand(
+      {
+        executable: "/bin/sh",
+        arguments: ["-c", '/bin/sleep 30 & echo $! > "$1"; wait', "--", abortPidFile],
+        cwd: workspace,
+        timeoutMs: 5_000,
+      },
+      controller.signal,
+    );
+    const abortDescendantPid = await waitForPidFile(abortPidFile);
+    expect(isPidAlive(abortDescendantPid)).toBe(true);
+    controller.abort();
+    await expect(aborted).rejects.toThrow("cancelled");
+    expect(await waitForProcessExit(abortDescendantPid)).toBe(true);
   });
 });
 
