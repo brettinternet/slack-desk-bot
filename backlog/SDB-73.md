@@ -1,7 +1,7 @@
 ---
 id: SDB-73
 title: Expand macOS CI test coverage, reconcile README drift, and track patch debt
-status: todo
+status: in-progress
 priority: medium
 labels: [ci, docs]
 created: 2026-12-07T17:22:08Z
