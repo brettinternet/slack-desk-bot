@@ -3,10 +3,9 @@ id: SDB-73
 title: Expand macOS CI test coverage, reconcile README drift, and track patch debt
 status: todo
 priority: medium
-assignees: ["@slack/socket-mode"]
 labels: [ci, docs]
 created: 2026-12-07T17:22:08Z
-updated: 2026-12-07T17:27:26Z
+updated: 2026-12-07T18:02:08Z
 ---
 
 Three maintenance and verification gaps leave macOS regressions and documentation contradictions undetected:
