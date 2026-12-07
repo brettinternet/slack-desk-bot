@@ -1,12 +1,12 @@
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { prepareTextPrompt } from "./agent-prompt.ts";
 import { runSandboxedJsonl } from "./cli-process.ts";
 import { ConversationStore } from "./conversation-store.ts";
-import { seatbeltProfile } from "./seatbelt.ts";
+import { resolveBackendServiceDir, seatbeltProfile, writeVerifiedPolicyFile } from "./seatbelt.ts";
 import type {
   AgentAttachment,
   AgentBackend,
@@ -31,6 +31,7 @@ interface ActiveRun {
 export interface CodexBackendOptions {
   executable?: string;
   home?: string;
+  serviceDir?: string;
   instructions?: string;
   now?: () => number;
   spawnProcess?: typeof spawn;
@@ -119,6 +120,7 @@ function detectCodexSystemPromptSupport(executable: string, home: string): boole
 export class CodexBackend implements AgentBackend {
   private readonly executable: string;
   private readonly home: string;
+  private readonly serviceDir: string;
   private readonly store: ConversationStore<StoredConversation>;
   private readonly sandboxPath: string;
   private readonly mappings = new Map<string, StoredConversation>();
@@ -137,23 +139,24 @@ export class CodexBackend implements AgentBackend {
     }
     this.executable = findCodexExecutable(options.executable);
     this.home = resolve(options.home ?? defaultCodexHome(workspace));
+    this.serviceDir = resolveBackendServiceDir(this.home, workspace, options.serviceDir);
     this.store = new ConversationStore<StoredConversation>(
-      join(this.home, STORE_FILE),
+      join(this.serviceDir, STORE_FILE),
       (mapping) => typeof mapping.threadId === "string" && Number.isFinite(mapping.lastActiveAt),
       undefined,
       { component: "codex" },
     );
-    this.sandboxPath = join(this.home, SANDBOX_PROFILE);
+    this.sandboxPath = join(this.serviceDir, SANDBOX_PROFILE);
     this.now = options.now ?? Date.now;
     this.spawnProcess = options.spawnProcess ?? spawn;
     mkdirSync(this.home, { recursive: true, mode: 0o700 });
     chmodSync(this.home, 0o700);
+    mkdirSync(this.serviceDir, { recursive: true, mode: 0o700 });
+    chmodSync(this.serviceDir, 0o700);
     this.systemPromptSupported =
       options.systemPromptSupported ??
       (!options.instructions || detectCodexSystemPromptSupport(this.executable, this.home));
-    writeFileSync(this.sandboxPath, codexSandboxProfile(workspace, this.home, this.executable), {
-      mode: 0o600,
-    });
+    this.preparePolicyFiles();
     this.loadMappings();
   }
 
@@ -202,6 +205,7 @@ export class CodexBackend implements AgentBackend {
       ? ["exec", "resume", ...common, "-c", 'sandbox_mode="read-only"', existing.threadId, "-"]
       : ["exec", ...common, "--sandbox", "read-only", "-"];
     mkdirSync(join(this.home, "tmp"), { recursive: true, mode: 0o700 });
+    this.preparePolicyFiles();
     let threadId = existing?.threadId;
     let finalResponse = "";
     // Codex reports recoverable problems (for example an ignored malformed
@@ -309,6 +313,13 @@ export class CodexBackend implements AgentBackend {
       const forceKill = setTimeout(() => process.kill("SIGKILL"), 5_000);
       forceKill.unref();
     }
+  }
+
+  private preparePolicyFiles(): void {
+    writeVerifiedPolicyFile(
+      this.sandboxPath,
+      codexSandboxProfile(this.workspace, this.home, this.executable),
+    );
   }
 
   private loadMappings(): void {

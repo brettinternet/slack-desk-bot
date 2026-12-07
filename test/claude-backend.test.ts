@@ -1,6 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, readFileSync, rmSync, mkdirSync, writeFileSync, realpathSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -13,6 +21,7 @@ import {
   claudeSandboxProfile,
   prepareClaudePrompt,
 } from "../src/claude-backend.ts";
+import { backendServiceDir } from "../src/seatbelt.ts";
 
 interface FakeRun {
   events: string[];
@@ -189,7 +198,13 @@ describe("Claude sessions and stream output", () => {
         ),
       ).toBe("first");
       expect(tools).toBe(1);
-      expect(readFileSync(join(first.home, "conversations.json"), "utf8")).toContain("session-123");
+      const serviceDir = backendServiceDir(first.home);
+      expect(readFileSync(join(serviceDir, "conversations.json"), "utf8")).toContain("session-123");
+      expect(existsSync(join(first.home, "conversations.json"))).toBe(false);
+      expect(existsSync(join(first.home, "sandbox.sb"))).toBe(false);
+      expect(existsSync(join(first.home, "settings.json"))).toBe(false);
+      expect(calls[0]).toContain(join(serviceDir, "sandbox.sb"));
+      expect(calls[0]).toContain(join(serviceDir, "settings.json"));
       first.backend.dispose();
       const resumed = new ClaudeBackend(first.workspace, {
         executable: "/usr/bin/true",
@@ -271,10 +286,33 @@ describe("Claude sessions and stream output", () => {
     }
   });
 
+  test("regenerates policy files outside home before each run", async () => {
+    const calls: string[][] = [];
+    const item = backend([success("session-1", "first"), success("session-1", "second")], calls);
+    const serviceDir = backendServiceDir(item.home);
+    const sandboxPath = join(serviceDir, "sandbox.sb");
+    const settingsPath = join(serviceDir, "settings.json");
+    try {
+      const expectedSandbox = readFileSync(sandboxPath, "utf8");
+      const expectedSettings = readFileSync(settingsPath, "utf8");
+      writeFileSync(sandboxPath, "(version 1)\n(allow default)\n");
+      writeFileSync(settingsPath, '{"permissions":{"allow":["Bash"]}}\n');
+      await item.backend.run({ conversationId: "C1", requesterId: "U1", prompt: "first" });
+      expect(readFileSync(sandboxPath, "utf8")).toBe(expectedSandbox);
+      expect(readFileSync(settingsPath, "utf8")).toBe(expectedSettings);
+    } finally {
+      item.backend.dispose();
+      rmSync(item.root, { recursive: true, force: true });
+    }
+  });
+
   test("starts with an empty mapping when the store is corrupt", async () => {
     const item = backend([success("session-new", "fresh")], []);
     try {
-      writeFileSync(join(item.home, "conversations.json"), '{"version":1,"conversations":{"C1"');
+      writeFileSync(
+        join(backendServiceDir(item.home), "conversations.json"),
+        '{"version":1,"conversations":{"C1"',
+      );
       const restarted = new ClaudeBackend(item.workspace, {
         executable: "/usr/bin/true",
         home: item.home,

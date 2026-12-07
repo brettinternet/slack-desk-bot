@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -12,6 +12,7 @@ import {
   CodexProviderError,
   prepareCodexPrompt,
 } from "../src/codex-backend.ts";
+import { backendServiceDir } from "../src/seatbelt.ts";
 
 interface FakeRun {
   events: string[];
@@ -287,10 +288,41 @@ describe("Codex output", () => {
     }
   });
 
-  test("starts with an empty mapping when the store is corrupt", async () => {
-    const home = mkdtempSync(join(tmpdir(), "slack-desk-codex-corrupt-"));
+  test("stores profile and conversation store outside home and regenerates profile before each run", async () => {
+    const calls: string[][] = [];
+    const root = mkdtempSync(join(tmpdir(), "slack-desk-codex-policy-"));
+    const home = join(root, "home");
+    const serviceDir = backendServiceDir(home);
+    const backend = new CodexBackend(process.cwd(), {
+      executable: "/usr/bin/true",
+      home,
+      platform: "darwin",
+      systemPromptSupported: true,
+      spawnProcess: fakeSpawner([success("thread-1", "first")], calls),
+    });
     try {
-      writeFileSync(join(home, "conversations.json"), '{"version":1,"conversations":{"C1:1"');
+      const sandboxPath = join(serviceDir, "sandbox.sb");
+      const expectedSandbox = readFileSync(sandboxPath, "utf8");
+      writeFileSync(sandboxPath, "(version 1)\n(allow default)\n");
+      await backend.run({ conversationId: "C1:1", requesterId: "U1", prompt: "hello" });
+      expect(readFileSync(sandboxPath, "utf8")).toBe(expectedSandbox);
+      expect(readFileSync(join(serviceDir, "conversations.json"), "utf8")).toContain("thread-1");
+      expect(existsSync(join(home, "sandbox.sb"))).toBe(false);
+      expect(existsSync(join(home, "conversations.json"))).toBe(false);
+      expect(calls[0]).toContain(sandboxPath);
+    } finally {
+      backend.dispose();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("starts with an empty mapping when the store is corrupt", async () => {
+    const root = mkdtempSync(join(tmpdir(), "slack-desk-codex-corrupt-"));
+    const home = join(root, "home");
+    const serviceDir = backendServiceDir(home);
+    mkdirSync(serviceDir, { recursive: true });
+    try {
+      writeFileSync(join(serviceDir, "conversations.json"), '{"version":1,"conversations":{"C1:1"');
       const backend = new CodexBackend(process.cwd(), {
         executable: "/usr/bin/true",
         home,
@@ -303,7 +335,7 @@ describe("Codex output", () => {
       );
       backend.dispose();
     } finally {
-      rmSync(home, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
     }
   });
 

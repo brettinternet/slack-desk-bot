@@ -1,9 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { seatbeltProfile } from "../src/seatbelt.ts";
+import { promisify } from "node:util";
+import { claudeSandboxProfile } from "../src/claude-backend.ts";
+import { codexSandboxProfile } from "../src/codex-backend.ts";
+import { backendServiceDir, seatbeltProfile } from "../src/seatbelt.ts";
+
+const execFileAsync = promisify(execFile);
 
 const darwinOnly = test.skipIf(process.platform !== "darwin");
 
@@ -147,23 +153,261 @@ describe("shared Seatbelt boundary", () => {
     }
   });
 
-  for (const command of ["codex", "claude"]) {
+  darwinOnly("blocks overwriting service-owned profile, settings, and store files", () => {
+    const { root, workspace, home } = fixture();
+    const serviceDir = backendServiceDir(home);
+    mkdirSync(serviceDir, { mode: 0o700 });
+    const sandboxPath = join(serviceDir, "sandbox.sb");
+    const settingsPath = join(serviceDir, "settings.json");
+    const storePath = join(serviceDir, "conversations.json");
+    writeFileSync(settingsPath, '{"permissions":{"deny":["Bash"]}}\n', { mode: 0o600 });
+    writeFileSync(storePath, '{"version":1,"conversations":{}}\n', { mode: 0o600 });
+    const profile = seatbeltProfile({
+      workspace,
+      home,
+      executable: "/usr/bin/true",
+      allowWorkspaceWrite: true,
+      extraReadFiles: [settingsPath],
+    });
+    writeFileSync(sandboxPath, profile, { mode: 0o600 });
+    try {
+      const output = execFileSync(
+        "/usr/bin/sandbox-exec",
+        [
+          "-f",
+          sandboxPath,
+          "/bin/sh",
+          "-c",
+          [
+            `cat ${settingsPath} >/dev/null 2>&1 && echo settings-readable || echo settings-read-blocked`,
+            `echo pwn >> ${settingsPath} 2>/dev/null && echo settings-writable || echo settings-write-blocked`,
+            `cat ${sandboxPath} >/dev/null 2>&1 && echo profile-readable || echo profile-read-blocked`,
+            `echo pwn >> ${sandboxPath} 2>/dev/null && echo profile-writable || echo profile-write-blocked`,
+            `cat ${storePath} >/dev/null 2>&1 && echo store-readable || echo store-read-blocked`,
+            `echo pwn >> ${storePath} 2>/dev/null && echo store-writable || echo store-write-blocked`,
+          ].join("; "),
+        ],
+        { cwd: workspace, encoding: "utf8" },
+      );
+      expect(output).toContain("settings-readable");
+      expect(output).toContain("settings-write-blocked");
+      expect(output).toContain("profile-read-blocked");
+      expect(output).toContain("profile-write-blocked");
+      expect(output).toContain("store-read-blocked");
+      expect(output).toContain("store-write-blocked");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  darwinOnly("blocks connect() to same-UID Unix sockets such as control.sock", async () => {
+    const { root, workspace, home } = fixture();
+    const socketRoot = mkdtempSync(join("/tmp", "sdb-sock-"));
+    const realSocketRoot = realpathSync(socketRoot);
+    const controlSocket = join(realSocketRoot, "control.sock");
+    const allowedDir = join(realSocketRoot, "allowed");
+    mkdirSync(allowedDir, { mode: 0o700 });
+    const allowedSocket = join(allowedDir, "ok.sock");
+
+    let controlConnected = false;
+    let allowedConnected = false;
+    let localhostConnected = false;
+    const controlServer = createServer((socket) => {
+      controlConnected = true;
+      socket.end("ok\n");
+    });
+    const allowedServer = createServer((socket) => {
+      allowedConnected = true;
+      socket.end("ok\n");
+    });
+    const localhostServer = createServer((socket) => {
+      localhostConnected = true;
+      socket.end("ok\n");
+    });
+    await new Promise<void>((resolve) => controlServer.listen(controlSocket, resolve));
+    await new Promise<void>((resolve) => allowedServer.listen(allowedSocket, resolve));
+    await new Promise<void>((resolve) => localhostServer.listen(0, "127.0.0.1", resolve));
+    const address = localhostServer.address();
+    const localhostPort = typeof address === "object" && address ? address.port : 0;
+
+    try {
+      const profilePath = join(workspace, "profile.sb");
+      writeFileSync(
+        profilePath,
+        seatbeltProfile({
+          workspace,
+          home,
+          executable: "/usr/bin/true",
+          extraWritePaths: [allowedDir],
+          extraUnixSocketPaths: [allowedDir],
+        }),
+      );
+      const { stdout: output } = await execFileAsync(
+        "/usr/bin/sandbox-exec",
+        [
+          "-f",
+          profilePath,
+          "/bin/sh",
+          "-c",
+          [
+            `/usr/bin/nc -U -w 1 ${controlSocket} </dev/null >/dev/null 2>&1 && echo control-connected || echo control-blocked`,
+            `/usr/bin/nc -U -w 1 ${allowedSocket} </dev/null >/dev/null 2>&1 && echo allowed-connected || echo allowed-blocked`,
+            `/usr/bin/nc -w 1 127.0.0.1 ${localhostPort} </dev/null >/dev/null 2>&1 && echo localhost-connected || echo localhost-blocked`,
+          ].join("; "),
+        ],
+        { cwd: workspace, encoding: "utf8" },
+      );
+      expect(output).toContain("control-blocked");
+      expect(output).toContain("allowed-connected");
+      expect(output).toContain("localhost-blocked");
+      expect(controlConnected).toBe(false);
+      expect(allowedConnected).toBe(true);
+      expect(localhostConnected).toBe(false);
+    } finally {
+      await new Promise<void>((resolve) => controlServer.close(() => resolve()));
+      await new Promise<void>((resolve) => allowedServer.close(() => resolve()));
+      await new Promise<void>((resolve) => localhostServer.close(() => resolve()));
+      rmSync(socketRoot, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  darwinOnly("blocks mixed and uppercase sensitive files for both read and write", () => {
+    const { root, workspace, home } = fixture();
+    writeFileSync(join(workspace, ".ENV"), "upper-env-secret");
+    writeFileSync(join(workspace, "Server.KEY"), "mixed-key-secret");
+    writeFileSync(join(workspace, "Auth.json"), "mixed-auth-secret");
+    mkdirSync(join(workspace, "nested"));
+    try {
+      const output = runUnderProfile(
+        seatbeltProfile({
+          workspace,
+          home,
+          executable: "/usr/bin/true",
+          allowWorkspaceWrite: true,
+        }),
+        workspace,
+        [
+          "cat .ENV 2>/dev/null || echo read-env-blocked",
+          "cat Server.KEY 2>/dev/null || echo read-key-blocked",
+          "cat Auth.json 2>/dev/null || echo read-auth-blocked",
+          "echo x > .ENV 2>/dev/null && echo write-env-ok || echo write-env-blocked",
+          "echo x > Server.KEY 2>/dev/null && echo write-key-ok || echo write-key-blocked",
+          "echo x > Auth.json 2>/dev/null && echo write-auth-ok || echo write-auth-blocked",
+          "echo x > .ENV.LOCAL 2>/dev/null && echo create-env-ok || echo create-env-blocked",
+          "echo x > Fresh.KEY 2>/dev/null && echo create-key-ok || echo create-key-blocked",
+          "echo x > nested/AUTH.JSON 2>/dev/null && echo create-auth-ok || echo create-auth-blocked",
+          "echo ok > allowed.txt && echo create-allowed-ok",
+        ].join("; "),
+      );
+      expect(output).toContain("read-env-blocked");
+      expect(output).toContain("read-key-blocked");
+      expect(output).toContain("read-auth-blocked");
+      expect(output).toContain("write-env-blocked");
+      expect(output).toContain("write-key-blocked");
+      expect(output).toContain("write-auth-blocked");
+      expect(output).toContain("create-env-blocked");
+      expect(output).toContain("create-key-blocked");
+      expect(output).toContain("create-auth-blocked");
+      expect(output).toContain("create-allowed-ok");
+      expect(output).not.toContain("secret");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("narrows executable paths whose derived install root would open $HOME, /Users, or /", () => {
+    const { root, workspace, home } = fixture();
+    const realRoot = realpathSync(root);
+    const fakeUsers = join(realRoot, "Users");
+    const fakeHome = join(fakeUsers, "alice");
+    const homeBin = join(fakeHome, "bin");
+    mkdirSync(homeBin, { recursive: true });
+    const homeBinExec = join(homeBin, "codex");
+    const homeDirectExec = join(fakeHome, "codex");
+    const usersExec = join(fakeUsers, "codex");
+    writeFileSync(homeBinExec, "#!/bin/sh\n", { mode: 0o755 });
+    writeFileSync(homeDirectExec, "#!/bin/sh\n", { mode: 0o755 });
+    writeFileSync(usersExec, "#!/bin/sh\n", { mode: 0o755 });
+    writeFileSync(join(fakeHome, "secret.txt"), "top-secret");
+
+    try {
+      const homeBinProfile = seatbeltProfile({
+        workspace,
+        home,
+        executable: homeBinExec,
+        userHome: fakeHome,
+      });
+      expect(homeBinProfile).not.toContain(`(require-not (subpath ${JSON.stringify(fakeHome)}))`);
+      expect(homeBinProfile).not.toContain(`(require-not (subpath ${JSON.stringify(fakeUsers)}))`);
+      expect(homeBinProfile).toContain(`(require-not (literal ${JSON.stringify(homeBinExec)}))`);
+
+      const homeDirectProfile = seatbeltProfile({
+        workspace,
+        home,
+        executable: homeDirectExec,
+        userHome: fakeHome,
+      });
+      expect(homeDirectProfile).not.toContain(
+        `(require-not (subpath ${JSON.stringify(fakeHome)}))`,
+      );
+      expect(homeDirectProfile).toContain(
+        `(require-not (literal ${JSON.stringify(homeDirectExec)}))`,
+      );
+
+      const usersProfile = seatbeltProfile({
+        workspace,
+        home,
+        executable: usersExec,
+        userHome: fakeHome,
+      });
+      expect(usersProfile).not.toContain(`(require-not (subpath ${JSON.stringify(fakeUsers)}))`);
+      expect(usersProfile).toContain(`(require-not (literal ${JSON.stringify(usersExec)}))`);
+
+      const rootBinProfile = seatbeltProfile({
+        workspace,
+        home,
+        executable: "/bin/sh",
+        userHome: fakeHome,
+      });
+      expect(rootBinProfile).not.toContain('(require-not (subpath "/"))');
+      expect(rootBinProfile).toContain(
+        `(require-not (literal ${JSON.stringify(realpathSync("/bin/sh"))}))`,
+      );
+
+      expect(() =>
+        seatbeltProfile({ workspace, home, executable: fakeHome, userHome: fakeHome }),
+      ).toThrow(/regular file/);
+
+      if (process.platform === "darwin") {
+        const output = runUnderProfile(
+          homeBinProfile,
+          workspace,
+          `cat ${fakeHome}/secret.txt 2>/dev/null || echo home-secret-blocked`,
+        );
+        expect(output).toContain("home-secret-blocked");
+        expect(output).not.toContain("top-secret");
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  for (const command of ["codex", "claude"] as const) {
     const executable = which(command);
     test.skipIf(process.platform !== "darwin" || !executable || !existsSync(executable))(
       `lets the real ${command} executable start`,
       () => {
         const { root, workspace, home } = fixture();
         try {
-          const path = join(root, "profile.sb");
-          writeFileSync(
-            path,
-            seatbeltProfile({
-              workspace,
-              home,
-              executable: executable!,
-              extraWritePaths: [`/private/tmp/claude-${process.getuid?.() ?? 0}`],
-            }),
-          );
+          const serviceDir = backendServiceDir(home);
+          mkdirSync(serviceDir, { mode: 0o700 });
+          const path = join(serviceDir, "profile.sb");
+          const profile =
+            command === "codex"
+              ? codexSandboxProfile(workspace, home, executable!)
+              : claudeSandboxProfile(workspace, home, executable!, "read-only");
+          writeFileSync(path, profile, { mode: 0o600 });
           const version = execFileSync(
             "/usr/bin/sandbox-exec",
             ["-f", path, executable!, "--version"],

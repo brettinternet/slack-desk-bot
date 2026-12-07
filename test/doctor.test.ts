@@ -14,6 +14,7 @@ import {
 } from "../src/doctor.ts";
 import { HealthState, startHealthServer, type ReadinessStatus } from "../src/health.ts";
 import { LOCAL_PROTOCOL_VERSION } from "../src/local-protocol.ts";
+import { backendServiceDir } from "../src/seatbelt.ts";
 
 const workspace = join(process.cwd(), "test");
 const valid = {
@@ -325,9 +326,13 @@ describe("runDoctor", () => {
   });
 
   test("fails when a CLI backend conversation store is unreadable", async () => {
-    const home = mkdtempSync(join(tmpdir(), "slack-desk-doctor-store-"));
+    const root = mkdtempSync(join(tmpdir(), "slack-desk-doctor-store-"));
+    const home = join(root, "home");
+    const serviceDir = backendServiceDir(home);
+    mkdirSync(home, { recursive: true });
+    mkdirSync(serviceDir, { recursive: true });
     try {
-      writeFileSync(join(home, "conversations.json"), '{"version":1,"conversations":{"C1"');
+      writeFileSync(join(serviceDir, "conversations.json"), '{"version":1,"conversations":{"C1"');
       const result = await runDoctor(
         {
           ...valid,
@@ -345,7 +350,7 @@ describe("runDoctor", () => {
         ),
       ).toBe(true);
     } finally {
-      rmSync(home, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
     }
   });
 

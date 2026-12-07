@@ -77,29 +77,63 @@ export function isSensitiveRelativePath(path: string): boolean {
 }
 
 function escapedRegex(value: string): string {
-  return value.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&");
+  return value.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
+}
+
+function caseInsensitiveRegex(value: string): string {
+  return [...value]
+    .map((character) => {
+      if (/[a-zA-Z]/.test(character)) {
+        return `[${character.toLowerCase()}${character.toUpperCase()}]`;
+      }
+      return escapedRegex(character);
+    })
+    .join("");
+}
+
+function caseInsensitiveGlob(value: string): string {
+  return [...value]
+    .map((character) => {
+      if (/[a-zA-Z]/.test(character)) {
+        return `[${character.toLowerCase()}${character.toUpperCase()}]`;
+      }
+      return character;
+    })
+    .join("");
+}
+
+function sensitiveRuleRegexes(): string[] {
+  return SENSITIVE_PATH_RULES.map((rule) => {
+    switch (rule.kind) {
+      case "directory":
+        return `(.*/)?${caseInsensitiveRegex(rule.path)}(/|$)`;
+      case "basename":
+        return `(.*/)?${caseInsensitiveRegex(rule.name)}$`;
+      case "path-suffix":
+        return `(.*/)?${caseInsensitiveRegex(rule.path)}$`;
+      case "basename-prefix":
+        // `[^/]*` keeps the suffix inside one path segment so a directory such
+        // as `.env.d/` is not denied when the structured predicate allows it.
+        return `(.*/)?${caseInsensitiveRegex(rule.prefix)}(\\.[^/]*)?$`;
+      case "extension":
+        return `(.*/)?[^/]*${caseInsensitiveRegex(rule.extension)}$`;
+    }
+  });
 }
 
 /** Seatbelt regex fragment rooted at the configured workspace. */
 export function sensitiveSeatbeltRegex(workspace: string): string {
   const root = escapedRegex(workspace);
-  const patterns = SENSITIVE_PATH_RULES.map((rule) => {
-    switch (rule.kind) {
-      case "directory":
-        return `(.*/)?${escapedRegex(rule.path)}(/|$)`;
-      case "basename":
-        return `(.*/)?${escapedRegex(rule.name)}$`;
-      case "path-suffix":
-        return `(.*/)?${escapedRegex(rule.path)}$`;
-      case "basename-prefix":
-        // `[^/]*` keeps the suffix inside one path segment so a directory such
-        // as `.env.d/` is not denied when the structured predicate allows it.
-        return `(.*/)?${escapedRegex(rule.prefix)}(\\.[^/]*)?$`;
-      case "extension":
-        return `(.*/)?[^/]*${escapedRegex(rule.extension)}$`;
-    }
-  });
-  return `${root}/(${patterns.join("|")})`;
+  return `${root}/(${sensitiveRuleRegexes().join("|")})`;
+}
+
+/**
+ * Per-rule Seatbelt regexes rooted at the configured workspace. Splitting keeps
+ * each SBPL string literal well below `sandbox-exec`'s parser buffer limit.
+ */
+export function sensitiveSeatbeltRegexes(workspace: string): string[] {
+  const root = escapedRegex(workspace);
+  return sensitiveRuleRegexes().map((pattern) => `^${root}/${pattern}`);
 }
 
 function rootAndNested(path: string): string[] {
@@ -110,15 +144,23 @@ function rootAndNested(path: string): string[] {
 export function claudeSensitiveReadPermissions(): string[] {
   const globs = SENSITIVE_PATH_RULES.flatMap((rule): string[] => {
     switch (rule.kind) {
-      case "directory":
-        return rootAndNested(rule.path).flatMap((path) => [path, `${path}/**`]);
+      case "directory": {
+        const pattern = caseInsensitiveGlob(rule.path);
+        return rootAndNested(pattern).flatMap((path) => [path, `${path}/**`]);
+      }
       case "basename":
-      case "path-suffix":
-        return rootAndNested(rule.kind === "basename" ? rule.name : rule.path);
-      case "basename-prefix":
-        return rootAndNested(rule.prefix).concat(rootAndNested(`${rule.prefix}.*`));
-      case "extension":
-        return [`*${rule.extension}`, `**/*${rule.extension}`];
+      case "path-suffix": {
+        const pattern = caseInsensitiveGlob(rule.kind === "basename" ? rule.name : rule.path);
+        return rootAndNested(pattern);
+      }
+      case "basename-prefix": {
+        const pattern = caseInsensitiveGlob(rule.prefix);
+        return rootAndNested(pattern).concat(rootAndNested(`${pattern}.*`));
+      }
+      case "extension": {
+        const pattern = caseInsensitiveGlob(rule.extension);
+        return [`*${pattern}`, `**/*${pattern}`];
+      }
     }
   });
   return [...new Set(globs)].map((glob) => `Read(${glob})`);

@@ -1,12 +1,12 @@
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { prepareTextPrompt } from "./agent-prompt.ts";
 import { runSandboxedJsonl } from "./cli-process.ts";
 import { ConversationStore } from "./conversation-store.ts";
-import { seatbeltProfile } from "./seatbelt.ts";
+import { resolveBackendServiceDir, seatbeltProfile, writeVerifiedPolicyFile } from "./seatbelt.ts";
 import { claudeSensitiveReadPermissions } from "./sensitive-paths.ts";
 import type {
   AgentAttachment,
@@ -34,6 +34,7 @@ interface ActiveRun {
 export interface ClaudeBackendOptions {
   executable?: string;
   home?: string;
+  serviceDir?: string;
   instructions?: string;
   mode?: AgentMode;
   now?: () => number;
@@ -65,13 +66,17 @@ export function claudeSandboxProfile(
   claudeHome: string,
   executable: string,
   mode: AgentMode = "read-only",
+  settingsPath?: string,
 ): string {
+  const runtimePaths = claudeRuntimePaths();
   return seatbeltProfile({
     workspace,
     home: claudeHome,
     executable,
     allowWorkspaceWrite: mode === "read-write",
-    extraWritePaths: claudeRuntimePaths(),
+    extraWritePaths: runtimePaths,
+    extraReadFiles: settingsPath ? [settingsPath] : undefined,
+    extraUnixSocketPaths: runtimePaths,
   });
 }
 
@@ -164,6 +169,7 @@ function claudeSettings(mode: AgentMode): string {
 export class ClaudeBackend implements AgentBackend {
   private readonly executable: string;
   private readonly home: string;
+  private readonly serviceDir: string;
   private readonly mode: AgentMode;
   private readonly store: ConversationStore<StoredConversation>;
   private readonly sandboxPath: string;
@@ -184,28 +190,26 @@ export class ClaudeBackend implements AgentBackend {
     }
     this.executable = findClaudeExecutable(options.executable);
     this.home = resolve(options.home ?? defaultClaudeHome(workspace));
+    this.serviceDir = resolveBackendServiceDir(this.home, workspace, options.serviceDir);
     this.mode = options.mode ?? "read-only";
     this.store = new ConversationStore<StoredConversation>(
-      join(this.home, STORE_FILE),
+      join(this.serviceDir, STORE_FILE),
       (mapping) => typeof mapping.sessionId === "string" && Number.isFinite(mapping.lastActiveAt),
       undefined,
       { component: "claude" },
     );
-    this.sandboxPath = join(this.home, SANDBOX_PROFILE);
-    this.settingsPath = join(this.home, SETTINGS_FILE);
+    this.sandboxPath = join(this.serviceDir, SANDBOX_PROFILE);
+    this.settingsPath = join(this.serviceDir, SETTINGS_FILE);
     this.now = options.now ?? Date.now;
     this.spawnProcess = options.spawnProcess ?? spawn;
     mkdirSync(this.home, { recursive: true, mode: 0o700 });
     chmodSync(this.home, 0o700);
+    mkdirSync(this.serviceDir, { recursive: true, mode: 0o700 });
+    chmodSync(this.serviceDir, 0o700);
     this.systemPromptSupported =
       options.systemPromptSupported ??
       (!options.instructions || detectClaudeSystemPromptSupport(this.executable, this.home));
-    writeFileSync(this.settingsPath, claudeSettings(this.mode), { mode: 0o600 });
-    writeFileSync(
-      this.sandboxPath,
-      claudeSandboxProfile(workspace, this.home, this.executable, this.mode),
-      { mode: 0o600 },
-    );
+    this.preparePolicyFiles();
     this.loadMappings();
   }
 
@@ -257,6 +261,7 @@ export class ClaudeBackend implements AgentBackend {
       ...(existing ? ["--resume", existing.sessionId] : ["--session-id", generatedSessionId]),
     ];
     mkdirSync(join(this.home, "tmp"), { recursive: true, mode: 0o700 });
+    this.preparePolicyFiles();
     let sessionId: string | undefined = existing?.sessionId;
     let finalResponse = "";
     let providerError = false;
@@ -353,6 +358,20 @@ export class ClaudeBackend implements AgentBackend {
       const forceKill = setTimeout(() => process.kill("SIGKILL"), 5_000);
       forceKill.unref();
     }
+  }
+
+  private preparePolicyFiles(): void {
+    writeVerifiedPolicyFile(this.settingsPath, claudeSettings(this.mode));
+    writeVerifiedPolicyFile(
+      this.sandboxPath,
+      claudeSandboxProfile(
+        this.workspace,
+        this.home,
+        this.executable,
+        this.mode,
+        this.settingsPath,
+      ),
+    );
   }
 
   private loadMappings(): void {

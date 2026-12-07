@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { constants, realpathSync } from "node:fs";
-import { access, lstat, mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { access, lstat, mkdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { promisify } from "node:util";
 import { createConnection, createServer } from "node:net";
@@ -42,6 +42,7 @@ import {
   MAX_LOCAL_FRAME_BYTES,
 } from "./local-protocol.ts";
 import { PI_RESOURCE_POLICY_DESCRIPTION } from "./pi-backend.ts";
+import { backendServiceDir, writeVerifiedPolicyFile } from "./seatbelt.ts";
 
 export type DoctorStatus = "pass" | "fail" | "warning";
 
@@ -140,9 +141,11 @@ async function workspaceCredentialOverlap(
     ["the Claude credential directory", join(homeDirectory, ".claude")],
     ["the default Pi agent directory", join(homeDirectory, ".pi", "agent")],
     ["the macOS keychain directory", join(homeDirectory, "Library", "Keychains")],
-    ...Object.values(BACKENDS).map((backend): [string, string] => [
-      backend.storageSetting,
-      backend.sessionHome(config),
+    ...Object.values(BACKENDS).flatMap((backend): Array<[string, string]> => [
+      [backend.storageSetting, backend.sessionHome(config)],
+      ...(backend.serviceDir
+        ? [[`${backend.label} service directory`, backend.serviceDir(config)] as [string, string]]
+        : []),
     ]),
     ["the local control socket directory", dirname(config.socketPath)],
     [
@@ -159,9 +162,8 @@ async function workspaceCredentialOverlap(
 /** Only backends with an external conversation mapping store return a path. */
 function backendStorePath(config: Config): string | undefined {
   const backend = BACKENDS[config.agentBackend];
-  return backend.hasConversationStore
-    ? join(backend.sessionHome(config), "conversations.json")
-    : undefined;
+  if (!backend.hasConversationStore) return undefined;
+  return join(backend.serviceDir?.(config) ?? backend.sessionHome(config), "conversations.json");
 }
 
 async function checkSessionPath(config: Config): Promise<void> {
@@ -346,12 +348,11 @@ interface CliReadinessDependencies {
 
 /**
  * `sandbox-exec -p` truncates long profiles, so readiness checks the same way
- * the backends run: from a profile file inside the backend-owned home.
+ * the backends run: from a verified profile file in the service-owned directory.
  */
-async function writeProfile(home: string, profile: string): Promise<string> {
-  await mkdir(home, { recursive: true, mode: 0o700 });
-  const path = join(home, "readiness.sb");
-  await writeFile(path, profile, { mode: 0o600 });
+function writeProfile(home: string, profile: string): string {
+  const path = join(backendServiceDir(home), "readiness.sb");
+  writeVerifiedPolicyFile(path, profile);
   return path;
 }
 
@@ -404,8 +405,12 @@ export async function checkCodexReadiness(
     const profile = codexSandboxProfile(config.workspace, home, executable);
     await run(
       "/usr/bin/sandbox-exec",
-      ["-f", await writeProfile(home, profile), executable, "--version"],
-      { timeout: 20_000, cwd: config.workspace, env: environment },
+      ["-f", writeProfile(home, profile), executable, "--version"],
+      {
+        timeout: 20_000,
+        cwd: config.workspace,
+        env: environment,
+      },
     );
   } catch {
     throw new Error("Codex process confinement is unavailable; macOS Seatbelt must be enabled");
@@ -463,8 +468,12 @@ export async function checkClaudeReadiness(
     const profile = claudeSandboxProfile(config.workspace, home, executable, config.agentMode);
     await run(
       "/usr/bin/sandbox-exec",
-      ["-f", await writeProfile(home, profile), executable, "--version"],
-      { timeout: 20_000, cwd: config.workspace, env: environment },
+      ["-f", writeProfile(home, profile), executable, "--version"],
+      {
+        timeout: 20_000,
+        cwd: config.workspace,
+        env: environment,
+      },
     );
   } catch {
     throw new Error("Claude process confinement is unavailable; macOS Seatbelt must be enabled");

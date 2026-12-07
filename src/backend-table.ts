@@ -7,6 +7,7 @@ import { defaultSessionDirectory, PiBackend } from "./pi-backend.ts";
 import { McpContextProvider } from "./mcp-context.ts";
 import { githubCliClient } from "./github-client.ts";
 import { githubPrReader } from "./github-pr-tool.ts";
+import { backendServiceDir } from "./seatbelt.ts";
 
 export interface BackendReadinessChecks {
   pi(workspace: string): Promise<string>;
@@ -22,6 +23,7 @@ interface BackendDefinition {
   create(config: Config): AgentBackend;
   checkReady(config: Config, checks: BackendReadinessChecks): Promise<string>;
   sessionHome(config: Config): string;
+  serviceDir?(config: Config): string;
 }
 
 export const BACKENDS: Record<AgentBackendKind, BackendDefinition> = {
@@ -75,6 +77,8 @@ export const BACKENDS: Record<AgentBackendKind, BackendDefinition> = {
       }),
     checkReady: (config, checks) => checks.codex(config),
     sessionHome: (config) => config.codexHome ?? defaultCodexHome(config.workspace),
+    serviceDir: (config) =>
+      backendServiceDir(config.codexHome ?? defaultCodexHome(config.workspace)),
   },
   claude: {
     label: "Claude",
@@ -89,5 +93,7 @@ export const BACKENDS: Record<AgentBackendKind, BackendDefinition> = {
       }),
     checkReady: (config, checks) => checks.claude(config),
     sessionHome: (config) => config.claudeHome ?? defaultClaudeHome(config.workspace),
+    serviceDir: (config) =>
+      backendServiceDir(config.claudeHome ?? defaultClaudeHome(config.workspace)),
   },
 };
