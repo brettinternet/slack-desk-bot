@@ -38,13 +38,14 @@ import {
   awaitsThreadReply,
   CHANNEL_REPLY_GUIDANCE,
   type ChannelReply,
-  channelReplyReviser,
+  channelSummaryPrompt,
   channelThreadIntent,
   conversationId,
   formatSlackText,
   HELP_MESSAGE,
   isSupportedChannelMessage,
   isSupportedDirectMessage,
+  needsChannelSummary,
   parseSlackCommand,
   planChannelReply,
   slackUserMentions,
@@ -1579,26 +1580,12 @@ export class SlackAgent {
       return { outcome: "success", finalOutput: output };
     }
     const sharedChannel = !message.directMessage;
-    const reviser = sharedChannel ? channelReplyReviser(requestUserMentions(message)) : undefined;
     const request = {
       conversationId: id,
       requesterId: message.requesterId,
       prompt: sharedChannel
         ? [message.prompt.trim(), CHANNEL_REPLY_GUIDANCE].filter(Boolean).join("\n\n")
         : message.prompt,
-      ...(reviser
-        ? {
-            revision: {
-              next: reviser.next,
-              failed: (error: unknown) =>
-                this.reportOperatorError(
-                  "Channel reply summary failed; attaching the full response",
-                  message.requestId,
-                  errorType(error),
-                ),
-            },
-          }
-        : {}),
       ...(attachments.length > 0 ? { attachments } : {}),
       ...(message.budget ? { budget: message.budget } : {}),
       context: this.requestContext(message),
@@ -1606,8 +1593,28 @@ export class SlackAgent {
     const output = admission
       ? await this.options.agent.run(request, observer, admission)
       : await this.options.agent.run(request, observer);
-    const detail = reviser?.detail();
-    return { outcome: "success", finalOutput: output, ...(detail !== undefined ? { detail } : {}) };
+    if (sharedChannel && needsChannelSummary(output, requestUserMentions(message))) {
+      const summary = await this.summarizeChannelReply(output, message.requestId);
+      return { outcome: "success", finalOutput: summary ?? "", detail: output };
+    }
+    return { outcome: "success", finalOutput: output };
+  }
+
+  private async summarizeChannelReply(
+    response: string,
+    requestId: string,
+  ): Promise<string | undefined> {
+    if (!this.options.agent.summarize) return undefined;
+    try {
+      return await this.options.agent.summarize(channelSummaryPrompt(response));
+    } catch (error) {
+      this.reportOperatorError(
+        "Channel reply summary failed; attaching the full response",
+        requestId,
+        errorType(error),
+      );
+      return undefined;
+    }
   }
 
   /** Requester-scoped tool actions for one agent request, each capped per request. */

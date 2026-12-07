@@ -70,40 +70,55 @@ describe("QueuedAgentBackend", () => {
     queued.dispose();
   });
 
-  test("runs bounded revisions before the next queued request and keeps the last good response", async () => {
-    const first = deferred();
-    const calls: Array<{ prompt: string; context: boolean }> = [];
+  test("runs out-of-band summarization without touching conversation runs and enforces timeout and disposal", async () => {
+    const runCalls: string[] = [];
+    const summaryCalls: string[] = [];
+    const pending = deferred();
+    let aborted = false;
     const backend: AgentBackend = {
-      run: async ({ prompt, context }) => {
-        calls.push({ prompt, context: Boolean(context) });
-        if (prompt === "first") return first.promise;
-        if (prompt === "revise-2") throw new Error("provider failed");
-        return `${prompt} response`;
+      run: async ({ prompt }) => {
+        runCalls.push(prompt);
+        return "full";
+      },
+      summarize: async (prompt, signal) => {
+        summaryCalls.push(prompt);
+        if (prompt === "hang") {
+          signal?.addEventListener("abort", () => {
+            aborted = true;
+          });
+          return pending.promise;
+        }
+        return `summary:${prompt}`;
       },
       dispose: () => {},
     };
-    const queued = new QueuedAgentBackend(backend, limits());
-    const prompts = ["revise-1", "revise-2", "revise-3"];
-    const failures: unknown[] = [];
+    const queued = new QueuedAgentBackend(backend, limits({ timeoutMs: 25 }));
 
-    const firstRun = queued.run({
-      ...request("thread", "first"),
-      context: {},
-      revision: { next: () => prompts.shift(), failed: (error) => failures.push(error) },
-    });
-    const secondRun = queued.run(request("thread", "second"));
+    expect(await queued.summarize("long text")).toBe("summary:long text");
+    expect(runCalls).toEqual([]);
+    expect(summaryCalls).toEqual(["long text"]);
+
+    await expect(queued.summarize("hang")).rejects.toBeInstanceOf(AgentTimeoutError);
+    expect(aborted).toBe(true);
+    pending.resolve("late");
+
+    const unsupported = new QueuedAgentBackend(
+      { run: async () => "ok", dispose: () => {} },
+      limits(),
+    );
+    expect(await unsupported.summarize("long text")).toBeUndefined();
+    unsupported.dispose();
+
+    const slow = deferred();
+    const disposing = new QueuedAgentBackend(
+      { run: async () => "ok", summarize: () => slow.promise, dispose: () => {} },
+      limits(),
+    );
+    const inFlight = disposing.summarize("in-flight");
     await Bun.sleep(0);
-    first.resolve("long");
-
-    expect(await firstRun).toBe("revise-1 response");
-    expect(await secondRun).toBe("second response");
-    expect(calls).toEqual([
-      { prompt: "first", context: true },
-      { prompt: "revise-1", context: false },
-      { prompt: "revise-2", context: false },
-      { prompt: "second", context: false },
-    ]);
-    expect(failures).toEqual([new Error("provider failed")]);
+    disposing.dispose();
+    await expect(inFlight).rejects.toThrow("disposed");
+    slow.resolve("late");
     queued.dispose();
   });
 

@@ -165,41 +165,28 @@ function fitsSummary(
 }
 
 /**
- * Prompts for a standalone summary after a too-long channel reply. Retries summarize the original
- * full response again rather than condensing the previous summary.
+ * True when a shared-channel reply exceeds {@link CHANNEL_REPLY_LIMIT} after Slack escaping.
+ * `allowedUserMentions` is a subset of the mentions allowed at delivery; any other mention is
+ * checked escaped, which is only longer, so this check is never looser than delivery.
  */
-function channelSummaryPrompt(previousSummary?: string): string {
-  const request = `Write a standalone summary in at most ${SUMMARY_TARGET} characters: the answer, the material caveat, and the next step, so readers need not open the file. Do not mention the file or use tools. Reply with only the summary.`;
-  return previousSummary === undefined
-    ? `Your response above is too long for this shared Slack channel; the complete text will be attached as a file. ${request}`
-    : `That summary was ${previousSummary.trim().length} characters, which is still too long. Summarize your earlier full response again, not the previous summary. ${request}`;
+export function needsChannelSummary(
+  response: string,
+  allowedUserMentions: ReadonlySet<string> = new Set(),
+): boolean {
+  return formatChannelReply(response, allowedUserMentions).length > CHANNEL_REPLY_LIMIT;
 }
 
-/**
- * Requests summary turns until a response fits the channel budget. `allowedUserMentions` is a
- * subset of the mentions allowed at delivery; any other mention is checked escaped, which is only
- * longer, so this check is never looser than delivery.
- */
-export function channelReplyReviser(allowedUserMentions: ReadonlySet<string>): {
-  next(response: string): string | undefined;
-  detail(): string | undefined;
-} {
-  let detail: string | undefined;
-  return {
-    next(response) {
-      if (detail === undefined) {
-        if (formatChannelReply(response, allowedUserMentions).length <= CHANNEL_REPLY_LIMIT) {
-          return undefined;
-        }
-        detail = response;
-        return channelSummaryPrompt();
-      }
-      return fitsSummary(response, allowedUserMentions)
-        ? undefined
-        : channelSummaryPrompt(response);
-    },
-    detail: () => detail,
-  };
+/** Prompts for a single standalone summary of an overflowing shared-channel reply. */
+export function channelSummaryPrompt(response: string): string {
+  return [
+    `Summarize the following response for a shared Slack channel in at most ${SUMMARY_TARGET} characters.`,
+    "Lead with the answer, then any material caveat and next step, so readers need not open the attached file.",
+    "Do not mention the file or use tools. Reply with only the summary.",
+    "",
+    "<response>",
+    response.trim(),
+    "</response>",
+  ].join("\n");
 }
 
 export type ChannelReply =

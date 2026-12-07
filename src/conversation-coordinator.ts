@@ -60,25 +60,14 @@ export class ConversationCoordinator implements CancellableAgentBackend {
     admission?: AgentAdmission,
   ): Promise<string> {
     const lifecycle = this.observer(request, observer);
-    // Local attachments show the complete response, not a summary revised for Slack delivery.
-    let original: string | undefined;
-    const revision = request.revision;
-    const tracked = revision
-      ? {
-          ...request,
-          revision: {
-            next: (response: string) => {
-              original ??= response;
-              return revision.next(response);
-            },
-            failed: (error: unknown) => revision.failed(error),
-          },
-        }
-      : request;
     const result = admission
-      ? this.backend.run(tracked, lifecycle, admission)
-      : this.backend.run(tracked, lifecycle);
-    return this.publishResult(request.conversationId, result, () => original);
+      ? this.backend.run(request, lifecycle, admission)
+      : this.backend.run(request, lifecycle);
+    return this.publishResult(request.conversationId, result);
+  }
+
+  summarize(prompt: string, signal?: AbortSignal): Promise<string | undefined> {
+    return this.backend.summarize?.(prompt, signal) ?? Promise.resolve(undefined);
   }
 
   handleCommand(
@@ -187,17 +176,13 @@ export class ConversationCoordinator implements CancellableAgentBackend {
     };
   }
 
-  private async publishResult(
-    conversationId: string,
-    result: Promise<string>,
-    originalResponse: () => string | undefined = () => undefined,
-  ): Promise<string> {
+  private async publishResult(conversationId: string, result: Promise<string>): Promise<string> {
     try {
       const response = await result;
       this.emit({
         type: "response",
         conversationId,
-        response: boundedEventText(originalResponse() ?? response),
+        response: boundedEventText(response),
       });
       return response;
     } catch (error) {

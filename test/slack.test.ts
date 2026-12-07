@@ -323,7 +323,6 @@ describe("SlackAgent transport", () => {
           conversationId: "C1:1709999991.000100",
           requesterId: "U_ALLOWED",
           prompt: channelPrompt("offline mention"),
-          revision: expect.any(Object),
           context: {
             readThreadHistory: expect.any(Function),
             sendDirectMessage: expect.any(Function),
@@ -535,7 +534,6 @@ describe("SlackAgent transport", () => {
         conversationId: "C2:1709999980.000100",
         requesterId: "U_ALLOWED",
         prompt: channelPrompt("actually missed"),
-        revision: expect.any(Object),
         context: {
           readThreadHistory: expect.any(Function),
           sendDirectMessage: expect.any(Function),
@@ -1378,7 +1376,6 @@ describe("SlackAgent transport", () => {
         conversationId: "C1:1",
         requesterId: "U_ALLOWED",
         prompt: channelPrompt("request"),
-        revision: expect.any(Object),
         context: {
           readThreadHistory: expect.any(Function),
           sendDirectMessage: expect.any(Function),
@@ -1547,7 +1544,6 @@ describe("SlackAgent transport", () => {
         conversationId: "C1:1",
         requesterId: "U_ALLOWED",
         prompt: channelPrompt("thread request"),
-        revision: expect.any(Object),
         context: {
           readThreadHistory: expect.any(Function),
           sendDirectMessage: expect.any(Function),
@@ -1921,7 +1917,6 @@ describe("SlackAgent transport", () => {
         conversationId: "C1:3",
         requesterId: "U_ALLOWED",
         prompt: channelPrompt("Please broadcast the follow up"),
-        revision: expect.any(Object),
         context: {
           readThreadHistory: expect.any(Function),
           sendDirectMessage: expect.any(Function),
@@ -2549,7 +2544,6 @@ describe("SlackAgent transport", () => {
       true,
     );
     expect(run.mock.calls[0]?.[0]).toMatchObject({ prompt: "request" });
-    expect(run.mock.calls[0]?.[0]).not.toHaveProperty("revision");
 
     slack.chat.postMessage.mockClear();
     run.mockImplementation(async () => "word ".repeat(4_000));
@@ -2563,14 +2557,17 @@ describe("SlackAgent transport", () => {
 
   test("posts one budgeted channel summary with the complete response attached in the thread", async () => {
     const full = `Report <!channel> & details\n${"finding ".repeat(400)}`;
-    const calls: Array<{ prompt: string; context: boolean }> = [];
+    const runCalls: Array<{ prompt: string; context: boolean }> = [];
+    const summaryPrompts: string[] = [];
     const records: RequestLog[] = [];
     const rawBackend: AgentBackend = {
       run: async ({ prompt, context }) => {
-        calls.push({ prompt, context: Boolean(context) });
-        return calls.length === 1
-          ? full
-          : "Answer: ship it <!channel>. Caveat: flaky test. Next: rerun CI.";
+        runCalls.push({ prompt, context: Boolean(context) });
+        return full;
+      },
+      summarize: async (prompt) => {
+        summaryPrompts.push(prompt);
+        return "Answer: ship it <!channel>. Caveat: flaky test. Next: rerun CI.";
       },
       dispose: () => {},
     };
@@ -2589,10 +2586,10 @@ describe("SlackAgent transport", () => {
       client: slack,
     });
 
-    expect(calls).toHaveLength(2);
-    expect(calls[0]).toEqual({ prompt: channelPrompt("full report please"), context: true });
-    expect(calls[1]?.prompt).toContain("standalone summary in at most 700 characters");
-    expect(calls[1]?.context).toBe(false);
+    expect(runCalls).toEqual([{ prompt: channelPrompt("full report please"), context: true }]);
+    expect(summaryPrompts).toHaveLength(1);
+    expect(summaryPrompts[0]).toContain("at most 700 characters");
+    expect(summaryPrompts[0]).toContain(full.trim());
     expect(slack.chat.postMessage).not.toHaveBeenCalled();
     expect(slack.files.uploadV2).toHaveBeenCalledTimes(1);
     const upload = slack.files.uploadV2.mock.calls[0]?.[0];
@@ -2603,47 +2600,65 @@ describe("SlackAgent transport", () => {
     expect(records[0]).toMatchObject({ delivery_outcome: "success", published_messages: 1 });
   });
 
-  test("enforces the channel budget after formatting and bounds summary retries", async () => {
+  test("enforces the channel budget after formatting and falls back when summary overflows or fails", async () => {
     // 600 raw characters expand to 3,000 once escaped for Slack.
     const full = "&".repeat(600);
-    const prompts: string[] = [];
-    const rawBackend: AgentBackend = {
-      run: async ({ prompt }) => {
-        prompts.push(prompt);
-        return prompts.length === 1 ? full : "still too long ".repeat(80);
+    for (const [index, summarize] of [
+      async () => "still too long ".repeat(80),
+      async () => {
+        throw new Error("summarizer unavailable");
       },
-      dispose: () => {},
-    };
-    new SlackAgent({
-      botToken: "xoxb-test",
-      appToken: "xapp-test",
-      allowedUserIds: new Set(["U_ALLOWED"]),
-      agent: new QueuedAgentBackend(rawBackend, queueLimits()),
-    });
-    const slack = client();
+    ].entries()) {
+      const runPrompts: string[] = [];
+      let summaryCalls = 0;
+      const operatorErrors: string[] = [];
+      const rawBackend: AgentBackend = {
+        run: async ({ prompt }) => {
+          runPrompts.push(prompt);
+          return full;
+        },
+        summarize: async () => {
+          summaryCalls++;
+          return summarize();
+        },
+        dispose: () => {},
+      };
+      new SlackAgent({
+        botToken: "xoxb-test",
+        appToken: "xapp-test",
+        allowedUserIds: new Set(["U_ALLOWED"]),
+        agent: new QueuedAgentBackend(rawBackend, queueLimits()),
+        operatorError: (message) => operatorErrors.push(message),
+      });
+      const slack = client();
 
-    await app.handlers.get("app_mention")!({
-      body: { event_id: "E_FORMATTED_BUDGET" },
-      event: { user: "U_ALLOWED", text: "request", channel: "C1", ts: "4" },
-      client: slack,
-    });
+      await app.handlers.get("app_mention")!({
+        body: { event_id: `E_FORMATTED_BUDGET_${index}` },
+        event: { user: "U_ALLOWED", text: "request", channel: "C1", ts: "4" },
+        client: slack,
+      });
 
-    expect(prompts).toHaveLength(3);
-    expect(prompts[2]).toContain("Summarize your earlier full response again");
-    expect(slack.chat.postMessage).not.toHaveBeenCalled();
-    expect(slack.files.uploadV2).toHaveBeenCalledTimes(1);
-    expect(slack.files.uploadV2.mock.calls[0]?.[0]).toMatchObject({
-      channel_id: "C1",
-      thread_ts: "4",
-      content: full,
-      initial_comment: "The full response is long, so it is attached as a file.",
-    });
+      expect(runPrompts).toHaveLength(1);
+      expect(summaryCalls).toBe(1);
+      expect(slack.chat.postMessage).not.toHaveBeenCalled();
+      expect(slack.files.uploadV2).toHaveBeenCalledTimes(1);
+      expect(slack.files.uploadV2.mock.calls[0]?.[0]).toMatchObject({
+        channel_id: "C1",
+        thread_ts: "4",
+        content: full,
+        initial_comment: "The full response is long, so it is attached as a file.",
+      });
+      expect(operatorErrors).toEqual(
+        index === 1 ? ["Channel reply summary failed; attaching the full response"] : [],
+      );
+    }
   });
 
   test("sends one short honest channel reply when attaching the full response fails", async () => {
     for (const [index, summary] of ["Answer first. Next: rerun.", "x".repeat(2_000)].entries()) {
       const rawBackend: AgentBackend = {
-        run: async ({ prompt }) => (prompt.startsWith("request") ? "y ".repeat(1_000) : summary),
+        run: async () => "y ".repeat(1_000),
+        summarize: async () => summary,
         dispose: () => {},
       };
       const records: RequestLog[] = [];

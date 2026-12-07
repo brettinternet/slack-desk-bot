@@ -98,6 +98,7 @@ export interface PiBackendOptions {
   sessionIdleMs?: number;
   now?: () => number;
   sessionFactory?: (sessionManager: SessionManager) => Promise<AgentSession>;
+  summarySessionFactory?: (sessionManager: SessionManager) => Promise<AgentSession>;
   sessionLister?: () => Promise<SessionInfo[]>;
   freshSessionManagerFactory?: () => SessionManager;
   conversationStorePath?: string;
@@ -135,7 +136,7 @@ export class AgentResponseError extends Error {
 }
 
 export function createResponseCollector(observer?: AgentRunObserver) {
-  const output: string[] = [];
+  let lastMessage = "";
   let currentMessage: string[] | undefined;
   let failed = false;
 
@@ -153,14 +154,17 @@ export function createResponseCollector(observer?: AgentRunObserver) {
         observer?.onOutput?.(event.assistantMessageEvent.delta.length);
       } else if (event.type === "message_end" && event.message.role === "assistant") {
         failed = event.message.stopReason === "error";
-        if (!failed && currentMessage?.length) output.push(currentMessage.join(""));
+        if (!failed && currentMessage?.length) {
+          const text = currentMessage.join("").trim();
+          if (text) lastMessage = text;
+        }
         currentMessage = undefined;
       }
     },
-    /** Returns the collected text, or throws when the final assistant turn failed. */
+    /** Returns the final non-empty assistant text, or throws when the final assistant turn failed. */
     text(): string {
       if (failed) throw new AgentResponseError();
-      return output.join("\n\n").trim();
+      return lastMessage;
     },
   };
 }
@@ -225,6 +229,25 @@ export function createPiResources(workspace: string, options: PiResourceOptions 
         : []),
       ...(options.github ? [githubPrTool(options.github.reader, options.github.repos)] : []),
     ],
+    noExtensions: true,
+    noSkills: true,
+    noPromptTemplates: true,
+  });
+  return { agentDir, settingsManager, resourceLoader };
+}
+
+/**
+ * Loads isolated Pi resources for one-shot out-of-band summarization: no extensions, no skills,
+ * no prompt templates, untrusted workspace, and an empty tool allowlist.
+ */
+export function createPiSummaryResources(workspace: string, options: { agentDir?: string } = {}) {
+  const agentDir = options.agentDir ?? getAgentDir();
+  const settingsManager = SettingsManager.create(workspace, agentDir, { projectTrusted: false });
+  const resourceLoader = new DefaultResourceLoader({
+    cwd: workspace,
+    agentDir,
+    settingsManager,
+    extensionFactories: [workspacePolicy(workspace, [])],
     noExtensions: true,
     noSkills: true,
     noPromptTemplates: true,
@@ -350,6 +373,39 @@ export class PiBackend implements AgentBackend {
     return command === "status" ? this.status(conversationId) : this.reset(conversationId);
   }
 
+  /**
+   * Runs a single out-of-band, zero-tool summarization in an ephemeral in-memory session so it
+   * never touches a conversation's persisted transcript or exposes workspace/MCP/Slack tools.
+   */
+  async summarize(prompt: string, signal?: AbortSignal): Promise<string> {
+    if (this.disposed) throw new Error("Pi backend is disposed");
+    if (signal?.aborted) throw signal.reason;
+
+    const session = await this.createSummarySession(SessionManager.inMemory(this.workspace));
+    const collector = createResponseCollector();
+    const unsubscribe = session.subscribe(collector.handle);
+    let abortPromise: Promise<void> | undefined;
+    const abort = () => {
+      abortPromise ??= session.abort();
+    };
+    signal?.addEventListener("abort", abort, { once: true });
+
+    try {
+      if (signal?.aborted) throw signal.reason;
+      await session.prompt(prompt);
+      if (signal?.aborted) throw signal.reason;
+      return collector.text();
+    } catch (error) {
+      if (signal?.aborted) throw signal.reason;
+      throw error;
+    } finally {
+      signal?.removeEventListener("abort", abort);
+      if (abortPromise) await abortPromise;
+      unsubscribe();
+      session.dispose();
+    }
+  }
+
   dispose(): void {
     this.disposed = true;
     clearInterval(this.cleanupTimer);
@@ -454,6 +510,23 @@ export class PiBackend implements AgentBackend {
         ...(this.options.automationKinds?.length ? [AUTOMATION_TOOL] : []),
         ...(this.options.github ? [GITHUB_PR_TOOL] : []),
       ]),
+    });
+    return session;
+  }
+
+  private async createSummarySession(sessionManager: SessionManager): Promise<AgentSession> {
+    if (this.options.summarySessionFactory) {
+      return this.options.summarySessionFactory(sessionManager);
+    }
+    const { settingsManager, resourceLoader } = createPiSummaryResources(this.workspace);
+    await resourceLoader.reload();
+    const { session } = await createAgentSession({
+      cwd: this.workspace,
+      resourceLoader,
+      settingsManager,
+      sessionManager,
+      noTools: "all",
+      tools: [],
     });
     return session;
   }

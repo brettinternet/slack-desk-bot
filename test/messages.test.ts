@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import {
   awaitsThreadReply,
+  CHANNEL_REPLY_LIMIT,
+  channelSummaryPrompt,
   channelThreadIntent,
   conversationId,
   escapeSlackText,
@@ -8,7 +10,9 @@ import {
   isSupportedChannelMessage,
   isSupportedDirectMessage,
   MAX_SLACK_RESPONSE_MESSAGES,
+  needsChannelSummary,
   parseSlackCommand,
+  planChannelReply,
   slackUserMentions,
   splitSlackMessage,
   stripBotMention,
@@ -130,5 +134,50 @@ describe("Slack message helpers", () => {
 
   test("provides a visible response for empty agent output", () => {
     expect(splitSlackMessage("  ")).toEqual(["Completed without a text response."]);
+  });
+
+  test("detects channel replies exceeding the formatted limit and builds standalone summary prompts", () => {
+    expect(needsChannelSummary("short reply")).toBe(false);
+    expect(needsChannelSummary("a".repeat(CHANNEL_REPLY_LIMIT))).toBe(false);
+    expect(needsChannelSummary("a".repeat(CHANNEL_REPLY_LIMIT + 1))).toBe(true);
+    // 250 '&' characters expand to 1,250 characters once escaped.
+    expect(needsChannelSummary("&".repeat(250))).toBe(true);
+
+    const prompt = channelSummaryPrompt("  Long answer body.  ");
+    expect(prompt).toContain("at most 700 characters");
+    expect(prompt).toContain("Do not mention the file or use tools");
+    expect(prompt).toContain("<response>\nLong answer body.\n</response>");
+  });
+
+  test("plans channel replies with validated summaries and honest fallbacks", () => {
+    const allowed = new Set(["<@U1>"]);
+    expect(planChannelReply("Short <@U1> <!channel>", allowed)).toEqual({
+      kind: "inline",
+      text: "Short <@U1> &lt;!channel&gt;",
+    });
+
+    const full = "x".repeat(1_500);
+    expect(planChannelReply("Summary <@U1> <!channel>", allowed, { detail: full })).toEqual({
+      kind: "detail",
+      text: "Summary <@U1> &lt;!channel&gt;",
+      fallback: "Summary <@U1> &lt;!channel&gt;\n\n_The full response could not be attached._",
+      detail: full,
+    });
+
+    expect(planChannelReply("", allowed, { detail: full })).toEqual({
+      kind: "detail",
+      text: "The full response is long, so it is attached as a file.",
+      fallback:
+        "The response was too long to post here, and attaching it as a file failed. Ask for a shorter answer or try again.",
+      detail: full,
+    });
+
+    expect(planChannelReply("&".repeat(250), allowed, { detail: full })).toEqual({
+      kind: "detail",
+      text: "The full response is long, so it is attached as a file.",
+      fallback:
+        "The response was too long to post here, and attaching it as a file failed. Ask for a shorter answer or try again.",
+      detail: full,
+    });
   });
 });

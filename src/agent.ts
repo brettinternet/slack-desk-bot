@@ -58,21 +58,7 @@ export interface AgentRequest {
   signal?: AbortSignal;
   /** Per-turn limits enforced by the queue independently of backend cooperation. */
   budget?: TurnBudget;
-  /**
-   * Revises a response before delivery. The queue runs bounded follow-ups in the same job, so they
-   * share its admission, deadline, and cancellation.
-   */
-  revision?: ResponseRevision;
 }
-
-export interface ResponseRevision {
-  /** Returns a follow-up prompt when the response must be revised before delivery. */
-  next(response: string): string | undefined;
-  /** Reports a failed follow-up; the previous response is kept. */
-  failed(error: unknown): void;
-}
-
-const MAX_RESPONSE_REVISIONS = 2;
 
 export type AgentCommand = "reset" | "status" | "cancel";
 export type SessionCommand = Exclude<AgentCommand, "cancel">;
@@ -140,6 +126,8 @@ export interface AgentBackend {
   hasConversation?(conversationId: string): Promise<boolean>;
   listConversations?(): Promise<ConversationSummary[]>;
   run(request: AgentRequest, observer?: AgentRunObserver): Promise<string>;
+  /** Optional out-of-band, zero-tool summarization that does not touch any conversation session. */
+  summarize?(prompt: string, signal?: AbortSignal): Promise<string | undefined>;
   sessionCommand?(conversationId: string, command: SessionCommand): Promise<string>;
   dispose(): void;
 }
@@ -270,6 +258,7 @@ export class QueuedAgentBackend implements CancellableAgentBackend {
   private readonly pendingByRequester = new Map<string, number>();
   private readonly rateBuckets = new Map<string, RateBucket>();
   private readonly admissions = new WeakMap<AgentAdmission, AdmissionState>();
+  private readonly activeSummaries = new Set<(reason: unknown) => void>();
   private activeConversationCount = 0;
   private totalQueuedCount = 0;
   private disposed = false;
@@ -321,42 +310,45 @@ export class QueuedAgentBackend implements CancellableAgentBackend {
   ): Promise<string> {
     return this.enqueue(
       request,
-      (signal, budgeted) => this.runWithRevisions(request, signal, budgeted),
+      (signal, budgeted) => this.backend.run({ ...request, signal }, budgeted),
       observer,
       admission,
     );
   }
 
   /**
-   * Revision turns omit attachments and conversation tools so they cannot repeat side effects.
-   * A failed revision keeps the previous response; cancellation and deadlines still propagate.
+   * Runs a single out-of-band summarization outside conversation queues and persisted sessions,
+   * bounded by the backend's runtime timeout and disposal lifecycle.
    */
-  private async runWithRevisions(
-    request: AgentRequest,
-    signal: AbortSignal,
-    observer?: AgentRunObserver,
-  ): Promise<string> {
-    let response = await this.backend.run({ ...request, signal }, observer);
-    for (let revision = 0; revision < MAX_RESPONSE_REVISIONS; revision++) {
-      const prompt = request.revision?.next(response);
-      if (prompt === undefined) break;
-      try {
-        response = await this.backend.run(
-          {
-            conversationId: request.conversationId,
-            requesterId: request.requesterId,
-            prompt,
-            signal,
-          },
-          observer,
-        );
-      } catch (error) {
-        if (signal.aborted) throw error;
-        request.revision?.failed(error);
-        break;
-      }
+  async summarize(prompt: string, signal?: AbortSignal): Promise<string | undefined> {
+    if (this.disposed) throw new Error("Agent backend is disposed");
+    if (!this.backend.summarize) return undefined;
+    if (signal?.aborted) throw signal.reason;
+
+    const controller = new AbortController();
+    let rejectAbort!: (reason: unknown) => void;
+    const aborted = new Promise<never>((_, reject) => {
+      rejectAbort = reject;
+    });
+    const abort = (reason: unknown) => {
+      if (controller.signal.aborted) return;
+      controller.abort(reason);
+      rejectAbort(reason);
+    };
+    const onCallerAbort = () => abort(signal?.reason);
+    signal?.addEventListener("abort", onCallerAbort, { once: true });
+    const timer = setTimeout(() => abort(new AgentTimeoutError()), this.limits.timeoutMs);
+    this.activeSummaries.add(abort);
+
+    try {
+      const work = this.backend.summarize(prompt, controller.signal);
+      void work.catch(() => {});
+      return await Promise.race([work, aborted]);
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onCallerAbort);
+      this.activeSummaries.delete(abort);
     }
-    return response;
   }
 
   handleCommand(
@@ -427,6 +419,8 @@ export class QueuedAgentBackend implements CancellableAgentBackend {
     this.disposed = true;
 
     const error = new Error("Agent backend is disposed");
+    for (const abort of this.activeSummaries) abort(error);
+    this.activeSummaries.clear();
     for (const state of this.conversations.values()) {
       if (state.active && !state.active.controller.signal.aborted) {
         state.active.controller.abort(error);

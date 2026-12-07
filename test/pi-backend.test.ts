@@ -13,6 +13,7 @@ import { AgentBudgetExceededError, QueuedAgentBackend, type ToolUseKind } from "
 import {
   AgentResponseError,
   createPiResources,
+  createPiSummaryResources,
   createResponseCollector,
   PiBackend,
   preparePiPrompt,
@@ -294,6 +295,31 @@ describe("Pi configuration", () => {
       rmSync(workspace, { recursive: true, force: true });
     }
   });
+
+  test("creates isolated zero-tool resources for out-of-band summarization", async () => {
+    const workspace = mkdtempSync(join(tmpdir(), "slack-agent-summary-"));
+    try {
+      const { settingsManager, resourceLoader } = createPiSummaryResources(workspace);
+      await resourceLoader.reload();
+      const extensions = resourceLoader.getExtensions().extensions;
+
+      expect(settingsManager.isProjectTrusted()).toBe(false);
+      expect(resourceLoader.getAppendSystemPrompt()).toEqual([]);
+      expect(extensions.map((extension) => extension.path)).toEqual([
+        "<inline:slack-workspace-policy>",
+      ]);
+      const policy = extensions[0]!;
+      const toolCallHandler = policy.handlers.get("tool_call")?.[0];
+      expect(toolCallHandler).toBeDefined();
+      const blocked = await toolCallHandler!(
+        { toolName: "read", input: { path: "README.md" } } as never,
+        {} as never,
+      );
+      expect(blocked).toMatchObject({ block: true });
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("Pi attachment input", () => {
@@ -331,7 +357,7 @@ describe("Pi response collection", () => {
     expect(toolCount).toBe(2);
   });
 
-  test("keeps completed assistant messages and separates turns", () => {
+  test("keeps only the final non-empty assistant response across multi-step tool turns", () => {
     const collector = createResponseCollector();
     collector.handle(event({ type: "message_start", message: { role: "assistant" } }));
     collector.handle(
@@ -360,7 +386,39 @@ describe("Pi response collection", () => {
       }),
     );
 
-    expect(collector.text()).toBe("Inspecting\n\nDone");
+    expect(collector.text()).toBe("Done");
+  });
+
+  test("preserves the last non-empty assistant text when the final turn after a tool is empty", () => {
+    const collector = createResponseCollector();
+    collector.handle(event({ type: "message_start", message: { role: "assistant" } }));
+    collector.handle(
+      event({
+        type: "message_update",
+        assistantMessageEvent: { type: "text_delta", delta: "Sent the DM to Bob." },
+      }),
+    );
+    collector.handle(
+      event({
+        type: "message_end",
+        message: { role: "assistant", stopReason: "toolUse" },
+      }),
+    );
+    collector.handle(event({ type: "message_start", message: { role: "assistant" } }));
+    collector.handle(
+      event({
+        type: "message_update",
+        assistantMessageEvent: { type: "text_delta", delta: "   \n  " },
+      }),
+    );
+    collector.handle(
+      event({
+        type: "message_end",
+        message: { role: "assistant", stopReason: "stop" },
+      }),
+    );
+
+    expect(collector.text()).toBe("Sent the DM to Bob.");
   });
 
   test("discards partial text from failed attempts", () => {
@@ -681,5 +739,94 @@ describe("Pi session management", () => {
     expect(queued.snapshot().active).toBe(0);
     queued.admit("user").release();
     queued.dispose();
+  });
+
+  test("summarizes out-of-band in an ephemeral in-memory session without touching conversation transcripts", async () => {
+    const conversationPrompts: string[] = [];
+    const summaryPrompts: string[] = [];
+    let summarySessionFile: string | undefined = "sentinel";
+    let summaryAborted = false;
+    const summaryControls: FakeSessionControls = {
+      disposed: [],
+      names: [],
+      onPrompt: async (emit) => {
+        emit(event({ type: "message_start", message: { role: "assistant" } }));
+        emit(
+          event({
+            type: "message_update",
+            assistantMessageEvent: { type: "text_delta", delta: "Short summary." },
+          }),
+        );
+        emit(event({ type: "message_end", message: { role: "assistant", stopReason: "stop" } }));
+      },
+      onAbort: async () => {
+        summaryAborted = true;
+      },
+    };
+    const conversationControls: FakeSessionControls = {
+      disposed: [],
+      names: [],
+      onPrompt: async (emit) => {
+        emit(event({ type: "message_start", message: { role: "assistant" } }));
+        emit(
+          event({
+            type: "message_update",
+            assistantMessageEvent: { type: "text_delta", delta: "Full reply" },
+          }),
+        );
+        emit(event({ type: "message_end", message: { role: "assistant", stopReason: "stop" } }));
+      },
+    };
+    const backend = new PiBackend(process.cwd(), {
+      sessionDir: "/tmp",
+      conversationStorePath: testConversationStorePath(),
+      sessionLister: async () => [],
+      freshSessionManagerFactory: () => SessionManager.inMemory(process.cwd()),
+      sessionFactory: async (manager) => {
+        const session = fakeSession(manager, conversationControls);
+        const origPrompt = session.prompt.bind(session);
+        session.prompt = async (text: string, opts?: unknown) => {
+          conversationPrompts.push(text);
+          return origPrompt(text, opts as never);
+        };
+        return session;
+      },
+      summarySessionFactory: async (manager) => {
+        summarySessionFile = manager.getSessionFile();
+        const session = fakeSession(manager, summaryControls);
+        const origPrompt = session.prompt.bind(session);
+        session.prompt = async (text: string, opts?: unknown) => {
+          summaryPrompts.push(text);
+          return origPrompt(text, opts as never);
+        };
+        return session;
+      },
+    });
+
+    const full = await backend.run({
+      conversationId: "thread",
+      requesterId: "user",
+      prompt: "Explain everything",
+    });
+    const summary = await backend.summarize("Summarize this");
+
+    expect(full).toBe("Full reply");
+    expect(summary).toBe("Short summary.");
+    expect(summarySessionFile).toBeUndefined();
+    expect(conversationPrompts).toEqual(["Explain everything"]);
+    expect(summaryPrompts).toEqual(["Summarize this"]);
+    expect(summaryControls.disposed).toHaveLength(1);
+    expect(summaryControls.names).toEqual([]);
+    expect(await backend.listConversations()).toEqual([
+      expect.objectContaining({ conversationId: "thread" }),
+    ]);
+
+    const abortController = new AbortController();
+    abortController.abort(new Error("cancelled"));
+    await expect(backend.summarize("Summarize again", abortController.signal)).rejects.toThrow(
+      "cancelled",
+    );
+    expect(summaryAborted).toBe(false);
+    backend.dispose();
   });
 });
