@@ -1,11 +1,11 @@
 ---
 id: SDB-70
 title: Add streaming output budgets for Codex/Claude and rolling token/cost budgets
-status: todo
+status: in-progress
 priority: medium
 labels: [product, reliability]
 created: 2026-12-07T17:22:07Z
-updated: 2026-12-07T17:22:07Z
+updated: 2026-12-07T17:54:35Z
 ---
 
 Per-turn budget enforcement (`src/agent.ts:575-597`) has two cost-control blind spots:
