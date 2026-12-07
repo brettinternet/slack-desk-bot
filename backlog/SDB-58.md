@@ -1,11 +1,11 @@
 ---
 id: SDB-58
 title: Remove untrusted workspace auto-discovery for MCP config
-status: todo
+status: in-progress
 priority: urgent
 labels: [security, mcp]
 created: 2026-12-07T17:20:14Z
-updated: 2026-12-07T17:20:14Z
+updated: 2026-12-07T17:22:16Z
 ---
 
 `pi-backend.ts` explicitly marks the repository workspace as untrusted (`projectTrusted: false`) and blocks `.pi/` extensions, settings, and prompts. However, `loadMcpConfig()` in `src/mcp-context.ts` still auto-discovers `$SLACK_AGENT_CWD/.slack-desk-bot/mcp.json` ahead of `~/.config/slack-desk-bot/mcp.json` whenever `SLACK_AGENT_MCP_CONFIG_FILE` is unset.
