@@ -1,12 +1,12 @@
 ---
 id: SDB-77
 title: Deduplicate CLI backends and consolidate runtime schema validation
-status: todo
+status: in-progress
 priority: low
 labels: [architecture]
 blocked_by: [SDB-56, SDB-69, SDB-72]
 created: 2026-12-07T17:23:00Z
-updated: 2026-12-07T17:23:00Z
+updated: 2026-12-07T18:05:45Z
 ---
 
 Two sources of maintenance drift have accumulated across the codebase:
