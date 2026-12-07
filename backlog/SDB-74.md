@@ -1,12 +1,12 @@
 ---
 id: SDB-74
 title: Enforce allowlist/block checks in schedules and harden AbuseGate rules
-status: todo
+status: in-progress
 priority: high
 labels: [security, reliability]
 blocked_by: [SDB-61]
 created: 2026-12-07T17:22:59Z
-updated: 2026-12-07T17:22:59Z
+updated: 2026-12-07T17:32:44Z
 ---
 
 Two authorization and abuse-protection gaps allow removed/blocked users to keep messaging colleagues and let trivial formatting bypass or falsely trip `AbuseGate`:
