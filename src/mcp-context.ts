@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, relative } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import {
@@ -13,11 +13,10 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type, type TSchema } from "typebox";
 
-export const DEFAULT_MCP_CONFIG_RELATIVE_PATH = ".slack-desk-bot/mcp.json";
-
 export function defaultGlobalMcpConfigPath(): string {
   return join(homedir(), ".config", "slack-desk-bot", "mcp.json");
 }
+export const MAX_MCP_TOKEN_FILE_BYTES = 8 * 1024;
 const TOOL_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 const SERVER_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/;
 const SHA256 = /^[a-f0-9]{64}$/;
@@ -116,7 +115,35 @@ function validateSchema(value: unknown, label: string, depth = 0): void {
 
 function isInside(workspace: string, path: string): boolean {
   const nested = relative(realpathSync(workspace), realpathSync(path));
-  return nested === "" || (!nested.startsWith("..") && !isAbsolute(nested));
+  return (
+    nested === "" || (nested !== ".." && !nested.startsWith(`..${sep}`) && !isAbsolute(nested))
+  );
+}
+
+function hasControlCharacter(value: string): boolean {
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return true;
+  }
+  return false;
+}
+
+export function readMcpToken(tokenFile: string): string {
+  const metadata = statSync(tokenFile, { throwIfNoEntry: false });
+  if (!metadata?.isFile()) throw new Error(`MCP token file is not a file: ${tokenFile}`);
+  if (metadata.size > MAX_MCP_TOKEN_FILE_BYTES) {
+    throw new Error(`MCP token file exceeds ${MAX_MCP_TOKEN_FILE_BYTES} bytes: ${tokenFile}`);
+  }
+  const raw = readFileSync(tokenFile);
+  if (raw.byteLength > MAX_MCP_TOKEN_FILE_BYTES) {
+    throw new Error(`MCP token file exceeds ${MAX_MCP_TOKEN_FILE_BYTES} bytes: ${tokenFile}`);
+  }
+  const token = raw.toString("utf8").replace(/\r?\n$/, "");
+  if (!token || !token.trim()) throw new Error(`MCP token file is empty: ${tokenFile}`);
+  if (hasControlCharacter(token)) {
+    throw new Error(`MCP token file must not contain newlines or control characters: ${tokenFile}`);
+  }
+  return token;
 }
 
 function validateTokenFile(workspace: string, path: string, label: string): string {
@@ -125,7 +152,9 @@ function validateTokenFile(workspace: string, path: string, label: string): stri
   if (!metadata?.isFile()) throw new Error(`${label} tokenFile is not a file: ${path}`);
   if (isInside(workspace, path))
     throw new Error(`${label} tokenFile must be outside SLACK_AGENT_CWD`);
-  return realpathSync(path);
+  const resolved = realpathSync(path);
+  readMcpToken(resolved);
+  return resolved;
 }
 
 function validateUrl(value: unknown, label: string): string {
@@ -147,18 +176,17 @@ export function loadMcpConfig(
   configuredPath?: string,
   globalPath = defaultGlobalMcpConfigPath(),
 ): { path: string; config: McpConfig } | undefined {
-  const projectPath = join(workspace, DEFAULT_MCP_CONFIG_RELATIVE_PATH);
   if (configuredPath && !isAbsolute(configuredPath)) {
     throw new Error("SLACK_AGENT_MCP_CONFIG_FILE must be an absolute path");
   }
-  const path = configuredPath ?? (existsSync(projectPath) ? projectPath : globalPath);
+  const path = configuredPath ?? globalPath;
   if (!existsSync(path)) {
     if (configuredPath) throw new Error(`SLACK_AGENT_MCP_CONFIG_FILE is not a file: ${path}`);
     return undefined;
   }
   if (!statSync(path).isFile()) throw new Error(`MCP configuration is not a file: ${path}`);
-  if (path !== projectPath && isInside(workspace, path)) {
-    throw new Error("MCP configuration outside .slack-desk-bot must be outside SLACK_AGENT_CWD");
+  if (isInside(workspace, path)) {
+    throw new Error("MCP configuration must be outside SLACK_AGENT_CWD");
   }
 
   let parsed: unknown;
@@ -231,8 +259,7 @@ async function defaultConnect(
   server: McpServerConfig,
   signal?: AbortSignal,
 ): Promise<McpClientConnection> {
-  const token = server.tokenFile ? readFileSync(server.tokenFile, "utf8").trim() : undefined;
-  if (server.tokenFile && !token) throw new Error(`MCP token file is empty: ${server.tokenFile}`);
+  const token = server.tokenFile ? readMcpToken(server.tokenFile) : undefined;
   const client = new Client({ name: "slack-desk-bot", version: "0.1.0" });
   const transport = new StreamableHTTPClientTransport(new URL(server.url), {
     requestInit: {

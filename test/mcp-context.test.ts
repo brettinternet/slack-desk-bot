@@ -1,9 +1,16 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import {
-  DEFAULT_MCP_CONFIG_RELATIVE_PATH,
   loadMcpConfig,
+  MAX_MCP_TOKEN_FILE_BYTES,
   McpContextProvider,
   mcpSchemaSha256,
 } from "../src/mcp-context.ts";
@@ -12,17 +19,23 @@ function fixture() {
   const root = mkdtempSync(join(Bun.env.TMPDIR ?? "/tmp", "slack-desk-mcp-test-"));
   const workspace = join(root, "workspace");
   const secrets = join(root, "secrets");
+  const globalDir = join(root, "global");
+  const explicitDir = join(root, "explicit");
   mkdirSync(join(workspace, ".slack-desk-bot"), { recursive: true });
   mkdirSync(secrets);
+  mkdirSync(globalDir);
+  mkdirSync(explicitDir);
   const tokenFile = join(secrets, "token");
   writeFileSync(tokenFile, "test-token\n", { mode: 0o600 });
   chmodSync(tokenFile, 0o600);
   return {
     root,
     workspace,
+    secrets,
     tokenFile,
-    configPath: join(workspace, DEFAULT_MCP_CONFIG_RELATIVE_PATH),
-    globalConfigPath: join(root, "global", "mcp.json"),
+    workspaceConfigPath: join(workspace, ".slack-desk-bot", "mcp.json"),
+    globalConfigPath: join(globalDir, "mcp.json"),
+    explicitConfigPath: join(explicitDir, "mcp.json"),
   };
 }
 
@@ -43,30 +56,46 @@ function config(tokenFile: string) {
 }
 
 describe("MCP configuration", () => {
-  test("loads the ignored workspace location with exact allowed tools", () => {
+  test("ignores .slack-desk-bot/mcp.json inside SLACK_AGENT_CWD and loads only operator-owned paths", () => {
     const paths = fixture();
-    writeFileSync(paths.configPath, JSON.stringify(config(paths.tokenFile)));
+    writeFileSync(paths.workspaceConfigPath, JSON.stringify(config(paths.tokenFile)));
 
-    const loaded = loadMcpConfig(paths.workspace, undefined, paths.globalConfigPath);
+    expect(loadMcpConfig(paths.workspace, undefined, paths.globalConfigPath)).toBeUndefined();
 
-    expect(loaded?.path).toBe(realpathSync(paths.configPath));
-    expect(loaded?.config.servers.linear).toEqual({
+    writeFileSync(paths.globalConfigPath, JSON.stringify(config(paths.tokenFile)));
+    const loadedGlobal = loadMcpConfig(paths.workspace, undefined, paths.globalConfigPath);
+    expect(loadedGlobal?.path).toBe(realpathSync(paths.globalConfigPath));
+    expect(loadedGlobal?.config.servers.linear).toEqual({
       url: "https://mcp.linear.app/mcp/readonly",
       tokenFile: realpathSync(paths.tokenFile),
       allowedTools: {
         search_issues: { localName: "linear_search" },
       },
     });
+
+    writeFileSync(paths.explicitConfigPath, JSON.stringify(config(paths.tokenFile)));
+    const loadedExplicit = loadMcpConfig(
+      paths.workspace,
+      paths.explicitConfigPath,
+      paths.globalConfigPath,
+    );
+    expect(loadedExplicit?.path).toBe(realpathSync(paths.explicitConfigPath));
   });
 
-  test("uses the global configuration when the project has none", () => {
+  test("rejects any SLACK_AGENT_MCP_CONFIG_FILE path that resolves inside SLACK_AGENT_CWD", () => {
     const paths = fixture();
-    mkdirSync(join(paths.root, "global"), { recursive: true });
-    writeFileSync(paths.globalConfigPath, JSON.stringify(config(paths.tokenFile)));
+    writeFileSync(paths.workspaceConfigPath, JSON.stringify(config(paths.tokenFile)));
+    expect(() => loadMcpConfig(paths.workspace, paths.workspaceConfigPath)).toThrow(
+      "outside SLACK_AGENT_CWD",
+    );
 
-    const loaded = loadMcpConfig(paths.workspace, undefined, paths.globalConfigPath);
+    const customConfig = join(paths.workspace, "mcp-config.json");
+    writeFileSync(customConfig, JSON.stringify(config(paths.tokenFile)));
+    expect(() => loadMcpConfig(paths.workspace, customConfig)).toThrow("outside SLACK_AGENT_CWD");
 
-    expect(loaded?.path).toBe(realpathSync(paths.globalConfigPath));
+    const symlinkConfig = join(paths.root, "symlink-mcp.json");
+    symlinkSync(paths.workspaceConfigPath, symlinkConfig);
+    expect(() => loadMcpConfig(paths.workspace, symlinkConfig)).toThrow("outside SLACK_AGENT_CWD");
   });
 
   test("is optional by default and rejects executable transports and workspace tokens", () => {
@@ -74,7 +103,7 @@ describe("MCP configuration", () => {
     expect(loadMcpConfig(paths.workspace, undefined, paths.globalConfigPath)).toBeUndefined();
 
     writeFileSync(
-      paths.configPath,
+      paths.globalConfigPath,
       JSON.stringify({
         ...config(paths.tokenFile),
         servers: {
@@ -88,27 +117,23 @@ describe("MCP configuration", () => {
 
     const workspaceToken = join(paths.workspace, "token");
     writeFileSync(workspaceToken, "secret", { mode: 0o600 });
-    writeFileSync(paths.configPath, JSON.stringify(config(workspaceToken)));
+    writeFileSync(paths.globalConfigPath, JSON.stringify(config(workspaceToken)));
     expect(() => loadMcpConfig(paths.workspace, undefined, paths.globalConfigPath)).toThrow(
       "outside SLACK_AGENT_CWD",
     );
-
-    const customConfig = join(paths.workspace, "mcp-config.json");
-    writeFileSync(customConfig, JSON.stringify(config(paths.tokenFile)));
-    expect(() => loadMcpConfig(paths.workspace, customConfig)).toThrow("outside SLACK_AGENT_CWD");
   });
 
   test("rejects non-loopback plaintext endpoints and duplicate local names", () => {
     const paths = fixture();
     const value = config(paths.tokenFile);
     value.servers.linear.url = "http://example.com/mcp";
-    writeFileSync(paths.configPath, JSON.stringify(value));
+    writeFileSync(paths.globalConfigPath, JSON.stringify(value));
     expect(() => loadMcpConfig(paths.workspace, undefined, paths.globalConfigPath)).toThrow(
       "must use HTTPS",
     );
 
     writeFileSync(
-      paths.configPath,
+      paths.globalConfigPath,
       JSON.stringify({
         version: 1,
         servers: {
@@ -125,6 +150,56 @@ describe("MCP configuration", () => {
     expect(() => loadMcpConfig(paths.workspace, undefined, paths.globalConfigPath)).toThrow(
       "Duplicate local MCP tool name",
     );
+  });
+
+  test("rejects token files with newlines, control characters, or oversized contents before outbound HTTP requests", async () => {
+    const paths = fixture();
+    const invalidTokens = [
+      { name: "embedded-lf", content: "first-line\nsecond-line\n", error: "newlines or control" },
+      { name: "embedded-cr", content: "token\rX-Evil: 1", error: "newlines or control" },
+      { name: "control-char", content: "token\u0000suffix", error: "newlines or control" },
+      {
+        name: "oversized",
+        content: "a".repeat(MAX_MCP_TOKEN_FILE_BYTES + 1),
+        error: `exceeds ${MAX_MCP_TOKEN_FILE_BYTES} bytes`,
+      },
+    ];
+
+    let requests = 0;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        requests++;
+        return new Response("ok");
+      },
+    });
+
+    try {
+      for (const testCase of invalidTokens) {
+        const badTokenFile = join(paths.secrets, testCase.name);
+        writeFileSync(badTokenFile, testCase.content, { mode: 0o600 });
+        writeFileSync(paths.globalConfigPath, JSON.stringify(config(badTokenFile)));
+        expect(() => loadMcpConfig(paths.workspace, undefined, paths.globalConfigPath)).toThrow(
+          testCase.error,
+        );
+
+        const provider = new McpContextProvider({
+          version: 1,
+          servers: {
+            linear: {
+              url: `http://127.0.0.1:${server.port}/mcp`,
+              tokenFile: badTokenFile,
+              allowedTools: { search_issues: { localName: "linear_search" } },
+            },
+          },
+        });
+        await expect(provider.catalog()).rejects.toThrow(testCase.error);
+      }
+      expect(requests).toBe(0);
+    } finally {
+      server.stop(true);
+    }
   });
 });
 

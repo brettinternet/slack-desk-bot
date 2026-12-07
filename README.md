@@ -272,11 +272,10 @@ Project mappings in `.slack-desk-bot/identities.yaml` override global ones in `~
 
 ## MCP context (Pi)
 
-Expose an allowlisted set of tools from Streamable HTTP MCP servers. The config is read from the first path that exists:
+Expose an allowlisted set of tools from Streamable HTTP MCP servers. The config is read from the first operator-owned path that exists (always outside `SLACK_AGENT_CWD`):
 
 1. `SLACK_AGENT_MCP_CONFIG_FILE`
-2. `$SLACK_AGENT_CWD/.slack-desk-bot/mcp.json` (gitignore it)
-3. `~/.config/slack-desk-bot/mcp.json`
+2. `~/.config/slack-desk-bot/mcp.json`
 
 ```json
 {
@@ -298,7 +297,7 @@ Expose an allowlisted set of tools from Streamable HTTP MCP servers. The config 
 }
 ```
 
-Only listed tools are registered, and calls are checked again at runtime. URLs must be HTTPS or loopback HTTP. `stdio` isn't supported, token files must be outside `SLACK_AGENT_CWD`, and destructive tools are rejected. A `schemaSha256` mismatch fails startup. Use read-only credentials. Notion's hosted MCP isn't read-only, so put a read-only adapter in front of it. See [docs/mcp-linear.md](docs/mcp-linear.md).
+Only listed tools are registered, and calls are checked again at runtime. URLs must be HTTPS or loopback HTTP. `stdio` isn't supported, config and token files must be outside `SLACK_AGENT_CWD`, and destructive tools are rejected. A `schemaSha256` mismatch fails startup. Use read-only credentials. Notion's hosted MCP isn't read-only, so put a read-only adapter in front of it. See [docs/mcp-linear.md](docs/mcp-linear.md).
 
 ## Limits
 

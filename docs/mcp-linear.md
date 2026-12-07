@@ -7,7 +7,7 @@
     chmod 600 /abs/outside/workspace/linear-token
     ```
 
-3. Write `mcp.json` to `SLACK_AGENT_MCP_CONFIG_FILE`, `$SLACK_AGENT_CWD/.slack-desk-bot/mcp.json` (gitignore it), or `~/.config/slack-desk-bot/mcp.json`:
+3. Write `mcp.json` outside `SLACK_AGENT_CWD` to `SLACK_AGENT_MCP_CONFIG_FILE` or `~/.config/slack-desk-bot/mcp.json`:
 
     ```json
     {
