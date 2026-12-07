@@ -1,11 +1,11 @@
 ---
 id: SDB-57
 title: Eliminate Pi workspace-policy secret oracle, symlink leak, and path-normalization drift
-status: in-progress
+status: done
 priority: urgent
 labels: [security, pi]
 created: 2026-12-07T17:19:11Z
-updated: 2026-12-07T17:59:41Z
+updated: 2026-12-07T18:00:23Z
 ---
 
 Pi's workspace policy in `src/workspace-policy.ts` relies on post-hoc output filtering and incomplete path mirroring, leaving four concrete bypasses:
