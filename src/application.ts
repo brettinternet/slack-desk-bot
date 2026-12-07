@@ -196,6 +196,7 @@ export async function startApplication(
   const abuse = new AbuseGate({
     operatorUserIds: config.operatorUserIds,
     budgets: config.turnBudgets,
+    rollingBudgets: config.rollingBudgets,
     statePath: statePaths.abuseStatePath,
     log,
   });

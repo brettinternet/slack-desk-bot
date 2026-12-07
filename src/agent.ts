@@ -67,12 +67,21 @@ export type SessionCommand = Exclude<AgentCommand, "cancel">;
 /** `research` marks external lookups such as web, MCP, or GitHub tools. */
 export type ToolUseKind = "local" | "research";
 
+export interface TurnUsage {
+  /** Incremental tokens consumed in this step/event (input + output + cache). */
+  tokens?: number;
+  /** Incremental USD cost reported by the backend or provider for this step/event. */
+  costUsd?: number;
+}
+
 export interface AgentRunObserver {
   onQueued?(): void;
   onStarted?(): void;
   onToolUse(kind?: ToolUseKind): void;
   /** Reports newly generated response text so output budgets can stop a runaway turn. */
   onOutput?(characters: number): void;
+  /** Reports incremental token and/or USD usage so token and cost budgets can track a turn. */
+  onUsage?(usage: TurnUsage): void;
 }
 
 export interface TurnBudget {
@@ -80,9 +89,14 @@ export interface TurnBudget {
   maxResearchCalls: number;
   maxOutputCharacters: number;
   wallTimeMs: number;
+  /** Optional per-turn total token cap; omitted when unenforced. */
+  maxTokens?: number;
+  /** Optional per-turn USD spend cap; omitted when unenforced. */
+  maxCostUsd?: number;
 }
 
-export type TurnBudgetReason = "tool_budget" | "research_budget" | "output_budget";
+export type TurnBudgetReason =
+  "tool_budget" | "research_budget" | "output_budget" | "token_budget" | "cost_budget";
 
 export type ConversationStateName = "queued" | "running" | "idle" | "inactive";
 
@@ -642,6 +656,8 @@ function budgetedObserver(
   let tools = 0;
   let research = 0;
   let output = 0;
+  let tokens = 0;
+  let costUsd = 0;
   return {
     onQueued: () => downstream?.onQueued?.(),
     onStarted: () => downstream?.onStarted?.(),
@@ -653,8 +669,29 @@ function budgetedObserver(
     },
     onOutput: (characters) => {
       downstream?.onOutput?.(characters);
+      if (!Number.isFinite(characters) || characters <= 0) return;
       output += characters;
       if (output > budget.maxOutputCharacters) stop(new AgentBudgetExceededError("output_budget"));
+    },
+    onUsage: (usage) => {
+      downstream?.onUsage?.(usage);
+      if (typeof usage.tokens === "number" && Number.isFinite(usage.tokens) && usage.tokens > 0) {
+        tokens += usage.tokens;
+        if (budget.maxTokens !== undefined && tokens > budget.maxTokens) {
+          stop(new AgentBudgetExceededError("token_budget"));
+          return;
+        }
+      }
+      if (
+        typeof usage.costUsd === "number" &&
+        Number.isFinite(usage.costUsd) &&
+        usage.costUsd > 0
+      ) {
+        costUsd += usage.costUsd;
+        if (budget.maxCostUsd !== undefined && costUsd > budget.maxCostUsd) {
+          stop(new AgentBudgetExceededError("cost_budget"));
+        }
+      }
     },
   };
 }

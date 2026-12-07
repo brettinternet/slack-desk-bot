@@ -1,16 +1,25 @@
 import { createHash } from "node:crypto";
-import type { TurnBudget, TurnBudgetReason } from "./agent.ts";
+import type { TurnBudget, TurnBudgetReason, TurnUsage } from "./agent.ts";
 import { JsonStateStore } from "./json-file.ts";
 import { type LogWriter, writeStructuredLog } from "./log.ts";
 
 /** Bounded reason codes; prompts and file contents are never recorded. */
 export type AbuseReason =
-  "duplicate" | "spam" | "high_budget" | "cooldown" | "blocked" | TurnBudgetReason;
+  "duplicate" | "spam" | "high_budget" | "usage_budget" | "cooldown" | "blocked" | TurnBudgetReason;
 
 export type RejectionReason = Extract<
   AbuseReason,
-  "duplicate" | "spam" | "high_budget" | "cooldown" | "blocked"
+  "duplicate" | "spam" | "high_budget" | "usage_budget" | "cooldown" | "blocked"
 >;
+
+export interface RollingBudget {
+  /** Rolling window duration in milliseconds. */
+  windowMs: number;
+  /** Maximum cumulative tokens allowed within the window; omitted when unenforced. */
+  maxTokens?: number;
+  /** Maximum cumulative USD cost allowed within the window; omitted when unenforced. */
+  maxCostUsd?: number;
+}
 
 export interface AbuseEvent {
   at: number;
@@ -68,9 +77,19 @@ export type GateDecision =
 interface AbuseGateOptions {
   operatorUserIds: ReadonlySet<string>;
   budgets: { standard: TurnBudget; elevated: TurnBudget };
+  rollingBudgets?: {
+    standard: readonly RollingBudget[];
+    elevated: readonly RollingBudget[];
+  };
   statePath?: string;
   now?: () => number;
   log?: LogWriter;
+}
+
+interface UsageSample {
+  at: number;
+  tokens: number;
+  costUsd: number;
 }
 
 interface StoredAbuseState {
@@ -104,11 +123,18 @@ export class AbuseGate {
   private readonly fingerprints = new Map<string, number>();
   private readonly strikes = new Map<string, number[]>();
   private readonly replies = new Map<string, number>();
+  private readonly usageHistory = new Map<string, UsageSample[]>();
+  private readonly maxRollingWindowMs: number;
   private readonly events: AbuseEvent[] = [];
 
   constructor(private readonly options: AbuseGateOptions) {
     this.now = options.now ?? Date.now;
     this.log = options.log ?? writeStructuredLog;
+    this.maxRollingWindowMs = Math.max(
+      0,
+      ...(options.rollingBudgets?.standard ?? []).map((window) => window.windowMs),
+      ...(options.rollingBudgets?.elevated ?? []).map((window) => window.windowMs),
+    );
     this.store = options.statePath
       ? new JsonStateStore<StoredAbuseState>({
           path: options.statePath,
@@ -174,7 +200,18 @@ export class AbuseGate {
     if (!elevated && isHighBudget(request.prompt))
       return this.reject(user, conversation, "high_budget", now);
 
-    const budget = elevated ? this.options.budgets.elevated : this.options.budgets.standard;
+    const baseBudget = elevated ? this.options.budgets.elevated : this.options.budgets.standard;
+    const rollingWindows = elevated
+      ? this.options.rollingBudgets?.elevated
+      : this.options.rollingBudgets?.standard;
+    let budget = baseBudget;
+    if (rollingWindows?.length) {
+      const allowance = this.rollingAllowance(user, rollingWindows, now);
+      if (allowance.exceeded) {
+        return this.reject(user, conversation, "usage_budget", now, false);
+      }
+      budget = clampTurnBudget(baseBudget, allowance.remainingTokens, allowance.remainingCostUsd);
+    }
     // Short replies such as "yes, go ahead" legitimately recur in one conversation.
     const words = normalizePrompt(request.prompt).split(" ").filter(Boolean).length;
     if (request.fileIds.length === 0 && words < MIN_DUPLICATE_WORDS) {
@@ -185,6 +222,33 @@ export class AbuseGate {
     this.fingerprints.set(key, now + DUPLICATE_WINDOW_MS);
     bound(this.fingerprints);
     return { allowed: true, budget, forget: () => this.fingerprints.delete(key) };
+  }
+
+  /** Records reported token and/or USD usage for rolling per-user budget enforcement. */
+  recordUsage(user: string, usage: TurnUsage): void {
+    if (this.maxRollingWindowMs <= 0 || this.options.operatorUserIds.has(user)) return;
+    const tokens =
+      typeof usage.tokens === "number" && Number.isFinite(usage.tokens) && usage.tokens > 0
+        ? usage.tokens
+        : 0;
+    const costUsd =
+      typeof usage.costUsd === "number" && Number.isFinite(usage.costUsd) && usage.costUsd > 0
+        ? usage.costUsd
+        : 0;
+    if (tokens === 0 && costUsd === 0) return;
+
+    const now = this.now();
+    const cutoff = now - this.maxRollingWindowMs;
+    const samples = (this.usageHistory.get(user) ?? []).filter((sample) => sample.at > cutoff);
+    const last = samples.at(-1);
+    if (last && last.at === now) {
+      last.tokens += tokens;
+      last.costUsd += costUsd;
+    } else {
+      samples.push({ at: now, tokens, costUsd });
+    }
+    this.usageHistory.set(user, samples);
+    bound(this.usageHistory);
   }
 
   /** Records a per-turn budget abort as an abuse strike. */
@@ -329,7 +393,49 @@ export class AbuseGate {
     for (const map of [this.fingerprints, this.replies]) {
       for (const [key, expiresAt] of map) if (expiresAt <= now) map.delete(key);
     }
+    if (this.maxRollingWindowMs > 0) {
+      const cutoff = now - this.maxRollingWindowMs;
+      for (const [user, samples] of this.usageHistory) {
+        const active = samples.filter((sample) => sample.at > cutoff);
+        if (active.length === 0) this.usageHistory.delete(user);
+        else if (active.length !== samples.length) this.usageHistory.set(user, active);
+      }
+    }
     if (changed) this.save();
+  }
+
+  private rollingAllowance(
+    user: string,
+    windows: readonly RollingBudget[],
+    now: number,
+  ): { exceeded: true } | { exceeded: false; remainingTokens?: number; remainingCostUsd?: number } {
+    const samples = this.usageHistory.get(user) ?? [];
+    let remainingTokens: number | undefined;
+    let remainingCostUsd: number | undefined;
+    for (const window of windows) {
+      const cutoff = now - window.windowMs;
+      let usedTokens = 0;
+      let usedCostUsd = 0;
+      for (const sample of samples) {
+        if (sample.at > cutoff) {
+          usedTokens += sample.tokens;
+          usedCostUsd += sample.costUsd;
+        }
+      }
+      if (window.maxTokens !== undefined) {
+        const remaining = window.maxTokens - usedTokens;
+        if (remaining <= 0) return { exceeded: true };
+        remainingTokens =
+          remainingTokens === undefined ? remaining : Math.min(remainingTokens, remaining);
+      }
+      if (window.maxCostUsd !== undefined) {
+        const remaining = window.maxCostUsd - usedCostUsd;
+        if (remaining <= 0) return { exceeded: true };
+        remainingCostUsd =
+          remainingCostUsd === undefined ? remaining : Math.min(remainingCostUsd, remaining);
+      }
+    }
+    return { exceeded: false, remainingTokens, remainingCostUsd };
   }
 
   private assertUser(userId: string): void {
@@ -358,6 +464,31 @@ export class AbuseGate {
     };
     this.store.save(state);
   }
+}
+
+function clampTurnBudget(
+  budget: TurnBudget,
+  remainingTokens?: number,
+  remainingCostUsd?: number,
+): TurnBudget {
+  const maxTokens =
+    remainingTokens === undefined
+      ? budget.maxTokens
+      : budget.maxTokens === undefined
+        ? remainingTokens
+        : Math.min(budget.maxTokens, remainingTokens);
+  const maxCostUsd =
+    remainingCostUsd === undefined
+      ? budget.maxCostUsd
+      : budget.maxCostUsd === undefined
+        ? remainingCostUsd
+        : Math.min(budget.maxCostUsd, remainingCostUsd);
+  if (maxTokens === budget.maxTokens && maxCostUsd === budget.maxCostUsd) return budget;
+  return {
+    ...budget,
+    ...(maxTokens !== undefined ? { maxTokens } : {}),
+    ...(maxCostUsd !== undefined ? { maxCostUsd } : {}),
+  };
 }
 
 function bound(map: Map<string, unknown>): void {

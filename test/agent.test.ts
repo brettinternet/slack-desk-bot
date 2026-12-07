@@ -501,11 +501,18 @@ describe("QueuedAgentBackend", () => {
       maxResearchCalls: 1,
       maxOutputCharacters: 10,
       wallTimeMs: 10_000,
+      maxTokens: 100,
+      maxCostUsd: 0.5,
     };
-    const activity = new Map<string, Array<ToolUseKind | number>>([
+    const activity = new Map<
+      string,
+      Array<ToolUseKind | number | { tokens?: number; costUsd?: number }>
+    >([
       ["tools", ["local", "local", "local", "local"]],
       ["research", ["research", "local", "research"]],
       ["output", [6, 6]],
+      ["tokens", [{ tokens: 60 }, { tokens: 50 }]],
+      ["cost", [{ tokens: 20, costUsd: 0.3 }, { costUsd: 0.3 }]],
     ]);
     let settled = 0;
     const backend: AgentBackend = {
@@ -521,28 +528,45 @@ describe("QueuedAgentBackend", () => {
           );
           for (const item of activity.get(prompt)!) {
             if (typeof item === "number") observer?.onOutput?.(item);
+            else if (typeof item === "object") observer?.onUsage?.(item);
             else observer?.onToolUse(item);
           }
         }),
       dispose: () => {},
     };
-    const queued = new QueuedAgentBackend(backend, limits({ maxPendingPerRequester: 1 }));
+    const queued = new QueuedAgentBackend(
+      backend,
+      limits({ maxPendingPerRequester: 1, rateLimitBurst: 10 }),
+    );
 
+    const observedUsage: Array<{ tokens?: number; costUsd?: number }> = [];
     for (const [prompt, reason] of [
       ["tools", "tool_budget"],
       ["research", "research_budget"],
       ["output", "output_budget"],
+      ["tokens", "token_budget"],
+      ["cost", "cost_budget"],
     ] as const) {
       const admission = queued.admit("user");
       const error = await queued
-        .run({ ...request("thread", prompt), budget }, undefined, admission)
+        .run(
+          { ...request("thread", prompt), budget },
+          { onToolUse: () => {}, onUsage: (usage) => observedUsage.push(usage) },
+          admission,
+        )
         .catch((caught: unknown) => caught);
       expect(error).toBeInstanceOf(AgentBudgetExceededError);
       expect((error as AgentBudgetExceededError).reason).toBe(reason);
       await Bun.sleep(0);
       expect(queued.snapshot()).toMatchObject({ active: 0, queued: 0 });
     }
-    expect(settled).toBe(3);
+    expect(settled).toBe(5);
+    expect(observedUsage).toEqual([
+      { tokens: 60 },
+      { tokens: 50 },
+      { tokens: 20, costUsd: 0.3 },
+      { costUsd: 0.3 },
+    ]);
 
     const timed = queued.run({
       ...request("thread", "output"),

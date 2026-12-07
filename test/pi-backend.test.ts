@@ -9,7 +9,12 @@ import {
   type SessionInfo,
   SessionManager,
 } from "@earendil-works/pi-coding-agent";
-import { AgentBudgetExceededError, QueuedAgentBackend, type ToolUseKind } from "../src/agent.ts";
+import {
+  AgentBudgetExceededError,
+  QueuedAgentBackend,
+  type ToolUseKind,
+  type TurnUsage,
+} from "../src/agent.ts";
 import {
   AgentResponseError,
   createPiResources,
@@ -521,6 +526,48 @@ describe("Pi response collection", () => {
     );
 
     expect(() => collector.text()).toThrow(AgentResponseError);
+  });
+
+  test("reports token and optional cost usage from assistant message_end events", () => {
+    const usages: TurnUsage[] = [];
+    const collector = createResponseCollector({
+      onToolUse: () => {},
+      onUsage: (usage) => usages.push(usage),
+    });
+    collector.handle(
+      event({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          stopReason: "toolUse",
+          usage: {
+            input: 100,
+            output: 25,
+            cacheRead: 50,
+            cacheWrite: 0,
+            totalTokens: 175,
+            cost: { total: 0.012 },
+          },
+        },
+      }),
+    );
+    collector.handle(
+      event({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          stopReason: "stop",
+          usage: { input: 60, output: 40 },
+        },
+      }),
+    );
+    collector.handle(
+      event({
+        type: "message_end",
+        message: { role: "assistant", stopReason: "stop" },
+      }),
+    );
+    expect(usages).toEqual([{ tokens: 175, costUsd: 0.012 }, { tokens: 100 }]);
   });
 });
 

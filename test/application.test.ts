@@ -50,13 +50,27 @@ function config(): Config {
         maxResearchCalls: 10,
         maxOutputCharacters: 30_000,
         wallTimeMs: 180_000,
+        maxTokens: 200_000,
+        maxCostUsd: 1.0,
       },
       elevated: {
         maxToolCalls: 200,
         maxResearchCalls: 60,
         maxOutputCharacters: 120_000,
         wallTimeMs: 300_000,
+        maxTokens: 1_000_000,
+        maxCostUsd: 5.0,
       },
+    },
+    rollingBudgets: {
+      standard: [
+        { windowMs: 60 * 60_000, maxTokens: 1_000_000, maxCostUsd: 5.0 },
+        { windowMs: 24 * 60 * 60_000, maxTokens: 4_000_000, maxCostUsd: 20.0 },
+      ],
+      elevated: [
+        { windowMs: 60 * 60_000, maxTokens: 4_000_000, maxCostUsd: 20.0 },
+        { windowMs: 24 * 60 * 60_000, maxTokens: 15_000_000, maxCostUsd: 75.0 },
+      ],
     },
     configuredMaxConcurrentConversations: 3,
     sessionDir: undefined,

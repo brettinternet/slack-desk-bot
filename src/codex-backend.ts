@@ -14,6 +14,7 @@ import type {
   AgentRunObserver,
   ConversationSummary,
   SessionCommand,
+  TurnUsage,
 } from "./agent.ts";
 
 const SANDBOX_PROFILE = "sandbox.sb";
@@ -117,6 +118,32 @@ function detectCodexSystemPromptSupport(executable: string, home: string): boole
   }
 }
 
+function finitePositive(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function extractCodexUsage(event: Record<string, unknown>): TurnUsage | undefined {
+  const usage =
+    event.usage && typeof event.usage === "object"
+      ? (event.usage as Record<string, unknown>)
+      : undefined;
+  const inputTokens = finitePositive(usage?.input_tokens) ?? 0;
+  const outputTokens = finitePositive(usage?.output_tokens) ?? 0;
+  const totalTokens =
+    finitePositive(usage?.total_tokens) ??
+    (inputTokens + outputTokens > 0 ? inputTokens + outputTokens : undefined);
+  const costUsd =
+    finitePositive(usage?.cost_usd) ??
+    finitePositive(usage?.total_cost_usd) ??
+    finitePositive(event.cost_usd) ??
+    finitePositive(event.total_cost_usd);
+  if (totalTokens === undefined && costUsd === undefined) return undefined;
+  return {
+    ...(totalTokens !== undefined ? { tokens: totalTokens } : {}),
+    ...(costUsd !== undefined ? { costUsd } : {}),
+  };
+}
+
 export class CodexBackend implements AgentBackend {
   private readonly executable: string;
   private readonly home: string;
@@ -213,6 +240,7 @@ export class CodexBackend implements AgentBackend {
     // error only fails the request when no response arrives.
     let itemError: string | undefined;
     let turnError: string | undefined;
+    const streamedCharsByItem = new Map<string, number>();
     try {
       const exit = await runSandboxedJsonl({
         profile: this.sandboxPath,
@@ -238,14 +266,73 @@ export class CodexBackend implements AgentBackend {
             if (item?.type === "command_execution") observer?.onToolUse("local");
             else if (item?.type === "web_search" || item?.type === "mcp_tool_call")
               observer?.onToolUse("research");
+          } else if (event.type === "item.updated") {
+            const item = event.item as Record<string, unknown> | undefined;
+            if (item?.type === "agent_message") {
+              const key = typeof item.id === "string" ? item.id : "";
+              if (typeof item.delta === "string" && item.delta.length > 0) {
+                streamedCharsByItem.set(
+                  key,
+                  (streamedCharsByItem.get(key) ?? 0) + item.delta.length,
+                );
+                observer?.onOutput?.(item.delta.length);
+              } else if (typeof item.text === "string") {
+                const previous = streamedCharsByItem.get(key) ?? 0;
+                const delta = Math.max(0, item.text.length - previous);
+                if (delta > 0) {
+                  streamedCharsByItem.set(key, item.text.length);
+                  observer?.onOutput?.(delta);
+                }
+              }
+            }
+          } else if (event.type === "item.delta" || event.type === "agent_message.delta") {
+            const item = event.item as Record<string, unknown> | undefined;
+            const itemType =
+              typeof event.item_type === "string"
+                ? event.item_type
+                : typeof item?.type === "string"
+                  ? item.type
+                  : undefined;
+            if (
+              event.type === "agent_message.delta" ||
+              itemType === undefined ||
+              itemType === "agent_message"
+            ) {
+              const deltaText =
+                typeof event.delta === "string"
+                  ? event.delta
+                  : typeof item?.delta === "string"
+                    ? item.delta
+                    : undefined;
+              if (deltaText && deltaText.length > 0) {
+                const key =
+                  typeof event.item_id === "string"
+                    ? event.item_id
+                    : typeof item?.id === "string"
+                      ? item.id
+                      : "";
+                streamedCharsByItem.set(
+                  key,
+                  (streamedCharsByItem.get(key) ?? 0) + deltaText.length,
+                );
+                observer?.onOutput?.(deltaText.length);
+              }
+            }
           } else if (event.type === "item.completed") {
             const item = event.item as Record<string, unknown> | undefined;
             if (item?.type === "agent_message" && typeof item.text === "string") {
-              observer?.onOutput?.(item.text.length);
+              const key = typeof item.id === "string" ? item.id : "";
+              const streamed = streamedCharsByItem.get(key) ?? 0;
+              streamedCharsByItem.delete(key);
+              const remaining = Math.max(0, item.text.length - streamed);
+              if (remaining > 0) observer?.onOutput?.(remaining);
               finalResponse = item.text.trim();
             } else if (item?.type === "error" && typeof item.message === "string") {
               itemError = item.message;
             }
+          } else if (event.type === "turn.completed") {
+            const usage = extractCodexUsage(event);
+            if (usage) observer?.onUsage?.(usage);
           } else if (event.type === "turn.failed" || event.type === "error") {
             const error = event.error as Record<string, unknown> | undefined;
             turnError =

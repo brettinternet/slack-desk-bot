@@ -19,6 +19,7 @@ import type {
   AgentRunObserver,
   ConversationSummary,
   SessionCommand,
+  TurnUsage,
 } from "./agent.ts";
 import { prepareTextPrompt } from "./agent-prompt.ts";
 import { brokeredTools, type BrokeredToolsOptions } from "./brokered-commands.ts";
@@ -135,6 +136,33 @@ export class AgentResponseError extends Error {
   }
 }
 
+function finitePositive(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function extractPiUsage(message: unknown): TurnUsage | undefined {
+  if (!message || typeof message !== "object") return undefined;
+  const usage = (message as { usage?: unknown }).usage;
+  if (!usage || typeof usage !== "object") return undefined;
+  const record = usage as Record<string, unknown>;
+  const summed =
+    (finitePositive(record.input) ?? 0) +
+    (finitePositive(record.output) ?? 0) +
+    (finitePositive(record.cacheRead) ?? 0) +
+    (finitePositive(record.cacheWrite) ?? 0);
+  const tokens = finitePositive(record.totalTokens) ?? (summed > 0 ? summed : undefined);
+  const costRecord =
+    record.cost && typeof record.cost === "object"
+      ? (record.cost as Record<string, unknown>)
+      : undefined;
+  const costUsd = finitePositive(costRecord?.total);
+  if (tokens === undefined && costUsd === undefined) return undefined;
+  return {
+    ...(tokens !== undefined ? { tokens } : {}),
+    ...(costUsd !== undefined ? { costUsd } : {}),
+  };
+}
+
 export function createResponseCollector(observer?: AgentRunObserver) {
   let lastMessage = "";
   let currentMessage: string[] | undefined;
@@ -153,6 +181,8 @@ export function createResponseCollector(observer?: AgentRunObserver) {
         currentMessage?.push(event.assistantMessageEvent.delta);
         observer?.onOutput?.(event.assistantMessageEvent.delta.length);
       } else if (event.type === "message_end" && event.message.role === "assistant") {
+        const usage = extractPiUsage(event.message);
+        if (usage) observer?.onUsage?.(usage);
         failed = event.message.stopReason === "error";
         if (!failed && currentMessage?.length) {
           const text = currentMessage.join("").trim();

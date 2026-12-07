@@ -5,7 +5,12 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import { AgentBudgetExceededError, QueuedAgentBackend, type ToolUseKind } from "../src/agent.ts";
+import {
+  AgentBudgetExceededError,
+  QueuedAgentBackend,
+  type ToolUseKind,
+  type TurnUsage,
+} from "../src/agent.ts";
 import {
   CodexBackend,
   CodexCapabilityError,
@@ -534,6 +539,139 @@ describe("Codex output", () => {
       queued.admit("U5").release();
     } finally {
       queued.dispose();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("streams incremental item updates so output_budget aborts mid-response", async () => {
+    const { backend, home } = temporaryBackend(
+      [
+        {
+          events: [
+            JSON.stringify({ type: "thread.started", thread_id: "thread-stream" }),
+            JSON.stringify({
+              type: "item.updated",
+              item: { id: "msg_1", type: "agent_message", text: "hello " },
+            }),
+            JSON.stringify({
+              type: "item.updated",
+              item: { id: "msg_1", type: "agent_message", text: "hello world!" },
+            }),
+          ],
+          hold: true,
+        },
+      ],
+      [],
+    );
+    let output = 0;
+    const queued = new QueuedAgentBackend(backend, {
+      timeoutMs: 10_000,
+      queueWaitMs: 10_000,
+      maxQueuedPerConversation: 1,
+      maxConcurrentConversations: 1,
+      maxGlobalQueue: 1,
+      maxPendingPerRequester: 1,
+      rateLimitBurst: 5,
+      rateLimitRefillMs: 60_000,
+    });
+    try {
+      const error = await queued
+        .run(
+          {
+            conversationId: "C-stream",
+            requesterId: "U-stream",
+            prompt: "stream",
+            budget: {
+              maxToolCalls: 10,
+              maxResearchCalls: 10,
+              maxOutputCharacters: 10,
+              wallTimeMs: 10_000,
+            },
+          },
+          {
+            onToolUse: () => {},
+            onOutput: (characters) => (output += characters),
+          },
+        )
+        .catch((caught: unknown) => caught);
+      expect((error as AgentBudgetExceededError).reason).toBe("output_budget");
+      expect(output).toBe(12);
+    } finally {
+      queued.dispose();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("deduplicates streamed output and reports turn usage with or without cost", async () => {
+    const { backend, home } = temporaryBackend(
+      [
+        {
+          events: [
+            JSON.stringify({ type: "thread.started", thread_id: "thread-usage" }),
+            JSON.stringify({
+              type: "item.updated",
+              item: { id: "msg_1", type: "agent_message", text: "abc" },
+            }),
+            JSON.stringify({
+              type: "item.delta",
+              item_id: "msg_1",
+              item_type: "agent_message",
+              delta: "de",
+            }),
+            JSON.stringify({
+              type: "item.completed",
+              item: { id: "msg_1", type: "agent_message", text: "abcde!" },
+            }),
+            JSON.stringify({
+              type: "turn.completed",
+              usage: { input_tokens: 120, cached_input_tokens: 40, output_tokens: 30 },
+            }),
+          ],
+        },
+        {
+          events: [
+            JSON.stringify({
+              type: "item.completed",
+              item: { id: "msg_2", type: "agent_message", text: "priced" },
+            }),
+            JSON.stringify({
+              type: "turn.completed",
+              usage: { input_tokens: 80, output_tokens: 20, cost_usd: 0.015 },
+            }),
+          ],
+        },
+      ],
+      [],
+    );
+    const usages: TurnUsage[] = [];
+    let output = 0;
+    try {
+      expect(
+        await backend.run(
+          { conversationId: "C-usage", requesterId: "U-usage", prompt: "one" },
+          {
+            onToolUse: () => {},
+            onOutput: (characters) => (output += characters),
+            onUsage: (usage) => usages.push(usage),
+          },
+        ),
+      ).toBe("abcde!");
+      expect(output).toBe(6);
+      expect(usages).toEqual([{ tokens: 150 }]);
+
+      usages.length = 0;
+      expect(
+        await backend.run(
+          { conversationId: "C-usage", requesterId: "U-usage", prompt: "two" },
+          {
+            onToolUse: () => {},
+            onUsage: (usage) => usages.push(usage),
+          },
+        ),
+      ).toBe("priced");
+      expect(usages).toEqual([{ tokens: 100, costUsd: 0.015 }]);
+    } finally {
+      backend.dispose();
       rmSync(home, { recursive: true, force: true });
     }
   });

@@ -2,7 +2,13 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AbuseGate, isHighBudget, isSpam, normalizePrompt } from "../src/abuse-gate.ts";
+import {
+  AbuseGate,
+  isHighBudget,
+  isSpam,
+  normalizePrompt,
+  type RollingBudget,
+} from "../src/abuse-gate.ts";
 import type { TurnBudget } from "../src/agent.ts";
 import type { StructuredLog } from "../src/log.ts";
 
@@ -14,10 +20,19 @@ const standard: TurnBudget = {
 };
 const elevated: TurnBudget = { ...standard, maxToolCalls: 2 };
 
-function gate(options: { statePath?: string; now?: () => number; logs?: StructuredLog[] } = {}) {
+function gate(
+  options: {
+    statePath?: string;
+    now?: () => number;
+    logs?: StructuredLog[];
+    budgets?: { standard: TurnBudget; elevated: TurnBudget };
+    rollingBudgets?: { standard: readonly RollingBudget[]; elevated: readonly RollingBudget[] };
+  } = {},
+) {
   return new AbuseGate({
     operatorUserIds: new Set(["UOPERATOR"]),
-    budgets: { standard, elevated },
+    budgets: options.budgets ?? { standard, elevated },
+    ...(options.rollingBudgets ? { rollingBudgets: options.rollingBudgets } : {}),
     ...(options.statePath ? { statePath: options.statePath } : {}),
     now: options.now ?? (() => 1_000),
     log: (record) => options.logs?.push(record),
@@ -219,5 +234,81 @@ describe("AbuseGate", () => {
     expect(ask(target, "inspect every source directory for Z")).toMatchObject({ allowed: true });
     expect(target.snapshot().blocks).toEqual([]);
     expect(target.snapshot().events).toEqual([]);
+  });
+
+  test("enforces rolling per-user token and cost budgets with elevated grants and operator exemption", () => {
+    let now = 10_000;
+    const logs: StructuredLog[] = [];
+    const target = gate({
+      now: () => now,
+      logs,
+      budgets: {
+        standard: { ...standard, maxTokens: 600, maxCostUsd: 0.6 },
+        elevated: { ...elevated, maxTokens: 2_000, maxCostUsd: 2.0 },
+      },
+      rollingBudgets: {
+        standard: [
+          { windowMs: 60 * 60_000, maxTokens: 1_000, maxCostUsd: 1.0 },
+          { windowMs: 24 * 60 * 60_000, maxTokens: 1_500, maxCostUsd: 1.5 },
+        ],
+        elevated: [
+          { windowMs: 60 * 60_000, maxTokens: 4_000, maxCostUsd: 4.0 },
+          { windowMs: 24 * 60 * 60_000, maxTokens: 10_000, maxCostUsd: 10.0 },
+        ],
+      },
+    });
+
+    // Partial usage clamps the next turn's remaining token/cost budget.
+    target.recordUsage("UUSER", { tokens: 700, costUsd: 0.7 });
+    const clamped = ask(target, "check the latest build failure");
+    expect(clamped).toMatchObject({
+      allowed: true,
+      budget: { maxTokens: 300, maxCostUsd: 0.30000000000000004 },
+    });
+
+    // Exhausting the hourly window rejects without putting the user in cooldown.
+    target.recordUsage("UUSER", { tokens: 300, costUsd: 0.1 });
+    expect(ask(target, "explain the retry logic here")).toEqual({
+      allowed: false,
+      reason: "usage_budget",
+      notify: true,
+    });
+    expect(ask(target, "explain another file for me")).toEqual({
+      allowed: false,
+      reason: "usage_budget",
+      notify: false,
+    });
+    expect(target.isBlocked("UUSER")).toBe(false);
+    expect(JSON.stringify(logs)).not.toContain("1000");
+
+    // An elevated grant raises rolling and per-turn limits immediately.
+    target.grant("UUSER", 30 * 60_000);
+    expect(ask(target, "explain the elevated path now")).toMatchObject({
+      allowed: true,
+      budget: { maxTokens: 2_000, maxCostUsd: 2.0 },
+    });
+
+    // After the grant expires, the hourly window expires too, leaving daily headroom.
+    now += 60 * 60_000;
+    const afterHour = ask(target, "check the daily budget headroom");
+    expect(afterHour).toMatchObject({
+      allowed: true,
+      budget: { maxTokens: 500, maxCostUsd: 0.6 },
+    });
+
+    // Exhausting daily cost rejects even if tokens remain.
+    target.recordUsage("UUSER", { tokens: 100, costUsd: 0.7 });
+    expect(ask(target, "run one more check please")).toEqual({
+      allowed: false,
+      reason: "usage_budget",
+      notify: true,
+    });
+
+    // Operators are exempt from rolling usage limits.
+    target.recordUsage("UOPERATOR", { tokens: 99_999, costUsd: 99 });
+    expect(ask(target, "operator request works", { user: "UOPERATOR" })).toMatchObject({
+      allowed: true,
+      budget: { maxTokens: 2_000, maxCostUsd: 2.0 },
+    });
   });
 });

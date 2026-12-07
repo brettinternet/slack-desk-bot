@@ -203,6 +203,9 @@ export function userFacingAgentError(error: unknown, requestId: string): string 
     return "You're sending requests too quickly. Wait a minute, then try again.";
   }
   if (error instanceof AgentBudgetExceededError) {
+    if (error.reason === "token_budget" || error.reason === "cost_budget") {
+      return "This request hit its per-turn usage budget and was stopped. Narrow it, or ask an operator to authorize a larger request.";
+    }
     return "This request hit its per-turn tool, research, or output budget and was stopped. Narrow it, or ask an operator to authorize a larger request.";
   }
   if (error instanceof AgentTimeoutError) {
@@ -220,6 +223,8 @@ const REJECTION_MESSAGES: Record<RejectionReason, string> = {
   spam: "This message wasn't processed because it matches the agent's spam rules. Send one focused request instead.",
   high_budget:
     "This asks for high-budget work, such as open-ended research or large tool or source fan-out. Narrow the request, or ask an operator to authorize it.",
+  usage_budget:
+    "You've reached your recent usage budget. Try again later, or ask an operator to authorize higher limits.",
   cooldown:
     "You're temporarily paused after repeated rejected requests. Try again later; `!cancel` still works.",
   blocked: "You're blocked from using this agent. Contact the operator; `!cancel` still works.",
@@ -1513,7 +1518,7 @@ export class SlackAgent {
     admission: AgentAdmission | undefined,
   ): Promise<void> {
     const startedAt = performance.now();
-    const status = this.createRequestStatus();
+    const status = this.createRequestStatus(message.requesterId);
     const agentCommand = command?.kind === "agent" ? command.command : undefined;
     const finishWorkingReaction =
       agentCommand === "status" || agentCommand === "cancel"
@@ -1599,13 +1604,15 @@ export class SlackAgent {
     }
   }
 
-  private createRequestStatus(): RequestStatus {
+  private createRequestStatus(requesterId: string): RequestStatus {
     let toolCount = 0;
+    const abuse = this.options.abuse;
     return {
       observer: {
         onQueued: () => {},
         onStarted: () => {},
         onToolUse: () => toolCount++,
+        ...(abuse ? { onUsage: (usage) => abuse.recordUsage(requesterId, usage) } : {}),
       },
       toolCount: () => toolCount,
     };

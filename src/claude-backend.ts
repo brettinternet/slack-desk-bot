@@ -133,6 +133,21 @@ function detectClaudeSystemPromptSupport(executable: string, home: string): bool
   }
 }
 
+function finitePositive(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function extractClaudeTokens(usage: unknown): number | undefined {
+  if (!usage || typeof usage !== "object") return undefined;
+  const record = usage as Record<string, unknown>;
+  const total =
+    (finitePositive(record.input_tokens) ?? 0) +
+    (finitePositive(record.output_tokens) ?? 0) +
+    (finitePositive(record.cache_creation_input_tokens) ?? 0) +
+    (finitePositive(record.cache_read_input_tokens) ?? 0);
+  return total > 0 ? total : undefined;
+}
+
 function claudeTools(mode: AgentMode): string[] {
   return mode === "read-write"
     ? ["Read", "Glob", "Grep", "Edit", "Write"]
@@ -246,6 +261,7 @@ export class ClaudeBackend implements AgentBackend {
       "--output-format",
       "stream-json",
       "--verbose",
+      "--include-partial-messages",
       "--permission-mode",
       "dontAsk",
       "--restricted",
@@ -265,6 +281,10 @@ export class ClaudeBackend implements AgentBackend {
     let sessionId: string | undefined = existing?.sessionId;
     let finalResponse = "";
     let providerError = false;
+    let streamedTextChars = 0;
+    let reportedTokens = 0;
+    let reportedCostUsd = 0;
+    const reportedMessageTokens = new Map<string, number>();
     try {
       const exit = await runSandboxedJsonl({
         profile: this.sandboxPath,
@@ -280,16 +300,49 @@ export class ClaudeBackend implements AgentBackend {
           new ClaudeOutputError("Claude Code emitted malformed JSONL output"),
         onEvent: (event) => {
           if (typeof event.session_id === "string") sessionId = event.session_id;
-          if (event.type === "assistant") {
+          if (event.type === "stream_event") {
+            const streamEvent = event.event as Record<string, unknown> | undefined;
+            if (streamEvent?.type === "content_block_delta") {
+              const delta = streamEvent.delta as Record<string, unknown> | undefined;
+              if (
+                delta?.type === "text_delta" &&
+                typeof delta.text === "string" &&
+                delta.text.length > 0
+              ) {
+                streamedTextChars += delta.text.length;
+                observer?.onOutput?.(delta.text.length);
+              }
+            }
+          } else if (event.type === "assistant") {
             const message = event.message as Record<string, unknown> | undefined;
             const content = Array.isArray(message?.content) ? message.content : [];
+            let messageTextChars = 0;
             for (const block of content) {
               if (!block || typeof block !== "object") continue;
               const { type, name, text } = block as Record<string, unknown>;
               if (type === "tool_use") observer?.onToolUse(claudeToolKind(name));
               if (type === "text" && typeof text === "string") {
-                observer?.onOutput?.(text.length);
+                messageTextChars += text.length;
                 finalResponse = text.trim();
+              }
+            }
+            const unstreamedChars = Math.max(0, messageTextChars - streamedTextChars);
+            streamedTextChars = 0;
+            if (unstreamedChars > 0) observer?.onOutput?.(unstreamedChars);
+
+            const stepTokens = extractClaudeTokens(message?.usage);
+            if (stepTokens !== undefined) {
+              if (typeof message?.id === "string") {
+                const previous = reportedMessageTokens.get(message.id) ?? 0;
+                const deltaTokens = Math.max(0, stepTokens - previous);
+                if (deltaTokens > 0) {
+                  reportedMessageTokens.set(message.id, previous + deltaTokens);
+                  reportedTokens += deltaTokens;
+                  observer?.onUsage?.({ tokens: deltaTokens });
+                }
+              } else {
+                reportedTokens += stepTokens;
+                observer?.onUsage?.({ tokens: stepTokens });
               }
             }
           } else if (event.type === "result") {
@@ -300,6 +353,22 @@ export class ClaudeBackend implements AgentBackend {
               providerError = true;
             if (typeof event.result === "string" && !providerError)
               finalResponse = event.result.trim();
+
+            const totalTokens = extractClaudeTokens(event.usage);
+            const deltaTokens =
+              totalTokens !== undefined ? Math.max(0, totalTokens - reportedTokens) : 0;
+            const totalCostUsd =
+              finitePositive(event.total_cost_usd) ?? finitePositive(event.cost_usd);
+            const deltaCostUsd =
+              totalCostUsd !== undefined ? Math.max(0, totalCostUsd - reportedCostUsd) : 0;
+            if (deltaTokens > 0 || deltaCostUsd > 0) {
+              reportedTokens += deltaTokens;
+              reportedCostUsd += deltaCostUsd;
+              observer?.onUsage?.({
+                ...(deltaTokens > 0 ? { tokens: deltaTokens } : {}),
+                ...(deltaCostUsd > 0 ? { costUsd: deltaCostUsd } : {}),
+              });
+            }
           }
         },
       });

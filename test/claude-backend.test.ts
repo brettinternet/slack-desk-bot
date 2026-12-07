@@ -13,7 +13,12 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import { AgentBudgetExceededError, QueuedAgentBackend, type ToolUseKind } from "../src/agent.ts";
+import {
+  AgentBudgetExceededError,
+  QueuedAgentBackend,
+  type ToolUseKind,
+  type TurnUsage,
+} from "../src/agent.ts";
 import {
   ClaudeBackend,
   ClaudeCapabilityError,
@@ -476,6 +481,180 @@ describe("Claude sessions and stream output", () => {
       queued.admit("U").release();
     } finally {
       queued.dispose();
+      rmSync(item.root, { recursive: true, force: true });
+    }
+  });
+
+  test("streams incremental text deltas so output_budget aborts mid-response", async () => {
+    const calls: string[][] = [];
+    const delta = (text: string) =>
+      JSON.stringify({
+        type: "stream_event",
+        session_id: "session-stream",
+        event: {
+          type: "content_block_delta",
+          index: 0,
+          delta: { type: "text_delta", text },
+        },
+      });
+    const item = backend(
+      [
+        {
+          events: [
+            JSON.stringify({ type: "system", subtype: "init", session_id: "session-stream" }),
+            delta("hello "),
+            delta("world!"),
+          ],
+          hold: true,
+        },
+      ],
+      calls,
+    );
+    let output = 0;
+    const queued = new QueuedAgentBackend(item.backend, {
+      timeoutMs: 10_000,
+      queueWaitMs: 10_000,
+      maxQueuedPerConversation: 1,
+      maxConcurrentConversations: 1,
+      maxGlobalQueue: 1,
+      maxPendingPerRequester: 1,
+      rateLimitBurst: 5,
+      rateLimitRefillMs: 60_000,
+    });
+    try {
+      const error = await queued
+        .run(
+          {
+            conversationId: "C-stream",
+            requesterId: "U-stream",
+            prompt: "stream",
+            budget: {
+              maxToolCalls: 10,
+              maxResearchCalls: 10,
+              maxOutputCharacters: 10,
+              wallTimeMs: 10_000,
+            },
+          },
+          {
+            onToolUse: () => {},
+            onOutput: (characters) => (output += characters),
+          },
+        )
+        .catch((caught: unknown) => caught);
+      expect(calls[0]).toContain("--include-partial-messages");
+      expect((error as AgentBudgetExceededError).reason).toBe("output_budget");
+      expect(output).toBe(12);
+    } finally {
+      queued.dispose();
+      rmSync(item.root, { recursive: true, force: true });
+    }
+  });
+
+  test("deduplicates streamed output and reports token and optional cost usage", async () => {
+    const item = backend(
+      [
+        {
+          events: [
+            JSON.stringify({ type: "system", subtype: "init", session_id: "session-usage" }),
+            JSON.stringify({
+              type: "stream_event",
+              event: {
+                type: "content_block_delta",
+                delta: { type: "text_delta", text: "abc" },
+              },
+            }),
+            JSON.stringify({
+              type: "stream_event",
+              event: {
+                type: "content_block_delta",
+                delta: { type: "text_delta", text: "de" },
+              },
+            }),
+            JSON.stringify({
+              type: "assistant",
+              message: {
+                id: "msg_1",
+                content: [{ type: "text", text: "abcde" }],
+                usage: {
+                  input_tokens: 100,
+                  cache_read_input_tokens: 20,
+                  output_tokens: 10,
+                },
+              },
+            }),
+            // Repeated assistant event for the same message ID must not double-count tokens.
+            JSON.stringify({
+              type: "assistant",
+              message: {
+                id: "msg_1",
+                content: [{ type: "tool_use", name: "Read" }],
+                usage: {
+                  input_tokens: 100,
+                  cache_read_input_tokens: 20,
+                  output_tokens: 10,
+                },
+              },
+            }),
+            JSON.stringify({
+              type: "result",
+              subtype: "success",
+              is_error: false,
+              result: "abcde",
+              session_id: "session-usage",
+              total_cost_usd: 0.042,
+              usage: {
+                input_tokens: 100,
+                cache_read_input_tokens: 20,
+                output_tokens: 15,
+              },
+            }),
+          ],
+        },
+        {
+          events: [
+            JSON.stringify({ type: "system", subtype: "init", session_id: "session-usage" }),
+            JSON.stringify({
+              type: "result",
+              subtype: "success",
+              is_error: false,
+              result: "no cost",
+              session_id: "session-usage",
+              usage: { input_tokens: 40, output_tokens: 10 },
+            }),
+          ],
+        },
+      ],
+      [],
+    );
+    const usages: TurnUsage[] = [];
+    let output = 0;
+    try {
+      expect(
+        await item.backend.run(
+          { conversationId: "C-u", requesterId: "U-u", prompt: "one" },
+          {
+            onToolUse: () => {},
+            onOutput: (characters) => (output += characters),
+            onUsage: (usage) => usages.push(usage),
+          },
+        ),
+      ).toBe("abcde");
+      expect(output).toBe(5);
+      expect(usages).toEqual([{ tokens: 130 }, { tokens: 5, costUsd: 0.042 }]);
+
+      usages.length = 0;
+      expect(
+        await item.backend.run(
+          { conversationId: "C-u", requesterId: "U-u", prompt: "two" },
+          {
+            onToolUse: () => {},
+            onUsage: (usage) => usages.push(usage),
+          },
+        ),
+      ).toBe("no cost");
+      expect(usages).toEqual([{ tokens: 50 }]);
+    } finally {
+      item.backend.dispose();
       rmSync(item.root, { recursive: true, force: true });
     }
   });

@@ -1,6 +1,7 @@
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import type { RollingBudget } from "./abuse-gate.ts";
 import type { QueueLimits, TurnBudget } from "./agent.ts";
 import { loadMcpConfig, type McpConfig } from "./mcp-context.ts";
 
@@ -27,6 +28,8 @@ export interface Config {
   queueLimits: QueueLimits;
   /** Ordinary users get `standard`; operators and operator-authorized users get `elevated`. */
   turnBudgets: { standard: TurnBudget; elevated: TurnBudget };
+  /** Rolling per-user token/USD budgets for non-operator users. */
+  rollingBudgets: { standard: readonly RollingBudget[]; elevated: readonly RollingBudget[] };
   configuredMaxConcurrentConversations: number;
   sessionDir?: string;
   maxActiveSessions: number;
@@ -292,13 +295,27 @@ export function loadConfig(environment: NodeJS.ProcessEnv = process.env): Config
         maxResearchCalls: 10,
         maxOutputCharacters: 30_000,
         wallTimeMs: Math.min(timeoutMs, DEFAULTS.standardWallTimeMs),
+        maxTokens: 200_000,
+        maxCostUsd: 1.0,
       },
       elevated: {
         maxToolCalls: 200,
         maxResearchCalls: 60,
         maxOutputCharacters: 120_000,
         wallTimeMs: timeoutMs,
+        maxTokens: 1_000_000,
+        maxCostUsd: 5.0,
       },
+    },
+    rollingBudgets: {
+      standard: [
+        { windowMs: 60 * 60_000, maxTokens: 1_000_000, maxCostUsd: 5.0 },
+        { windowMs: 24 * 60 * 60_000, maxTokens: 4_000_000, maxCostUsd: 20.0 },
+      ],
+      elevated: [
+        { windowMs: 60 * 60_000, maxTokens: 4_000_000, maxCostUsd: 20.0 },
+        { windowMs: 24 * 60 * 60_000, maxTokens: 15_000_000, maxCostUsd: 75.0 },
+      ],
     },
     configuredMaxConcurrentConversations,
     sessionDir: configuredSessionDir ? resolve(configuredSessionDir) : undefined,
