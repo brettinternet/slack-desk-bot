@@ -1,12 +1,12 @@
 ---
 id: SDB-78
 title: Expose request-scoped bot tools via internal MCP bridge for Claude and Codex feature parity
-status: todo
+status: in-progress
 priority: low
 labels: [architecture, product]
 blocked_by: [SDB-56, SDB-77]
 created: 2026-12-07T17:23:01Z
-updated: 2026-12-07T17:23:01Z
+updated: 2026-12-07T18:17:11Z
 ---
 
 Today thread history, direct messaging, schedules, watches, GitHub PR reviews, brokered commands, and MCP context are all Pi-only because they are wired through Pi's `InlineExtension` API (`src/pi-backend.ts`). Both Claude Code (`--strict-mcp-config`) and Codex natively speak MCP, and this repository already depends on `@modelcontextprotocol/sdk`.
