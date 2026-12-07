@@ -9,6 +9,7 @@ import {
   ghEnvironment,
   githubCliClient,
   type GitHubLookup,
+  parseIncludedResponse,
 } from "../src/github-client.ts";
 import { slackAutomationTool } from "../src/automation-tool.ts";
 
@@ -30,6 +31,7 @@ function fixture() {
     state: "open",
     merged_at: null as string | null,
     html_url: "https://github.com/work-org/project/pull/42",
+    base: { repo },
   };
   let issue = {
     number: 17,
@@ -135,6 +137,68 @@ describe("GitHub client", () => {
     }
     expect(logged.length).toBeGreaterThan(0);
     expect(logged.join("\n")).not.toContain(secret);
+  });
+
+  test("parseIncludedResponse skips proxy CONNECT, 1xx, and 3xx preamble blocks without stripping body text", async () => {
+    const proxied = parseIncludedResponse(
+      [
+        "HTTP/1.1 200 Connection established",
+        "Proxy-Agent: corporate-proxy/1.0",
+        "",
+        "HTTP/2 200 OK",
+        "Content-Type: application/json",
+        'Link: <https://api.github.com/x?page=2>; rel="next"',
+        "",
+        '{"ok":true}',
+      ].join("\r\n"),
+    );
+    expect(proxied).toEqual({
+      status: 200,
+      headers: new Map([
+        ["content-type", "application/json"],
+        ["link", '<https://api.github.com/x?page=2>; rel="next"'],
+      ]),
+      body: '{"ok":true}',
+    });
+
+    const chained = parseIncludedResponse(
+      [
+        "HTTP/1.1 200 Connection established",
+        "",
+        "HTTP/1.1 100 Continue",
+        "",
+        "HTTP/2 301 Moved Permanently",
+        "Location: https://api.github.com/repositories/123",
+        "",
+        "HTTP/2 200",
+        "X-Test: yes",
+        "",
+        '{"full_name":"other-org/renamed"}',
+      ].join("\r\n"),
+    );
+    expect(chained?.status).toBe(200);
+    expect(chained?.headers.get("x-test")).toBe("yes");
+    expect(chained?.body).toBe('{"full_name":"other-org/renamed"}');
+
+    const proxiedError = parseIncludedResponse(
+      'HTTP/1.1 200 Connection established\r\n\r\nHTTP/2 404 Not Found\r\n\r\n{"message":"Not Found"}',
+    );
+    expect(proxiedError?.status).toBe(404);
+
+    expect(parseIncludedResponse("HTTP/1.1 200 Connection established\r\n\r\n")).toBeUndefined();
+
+    const bodyLooksLikeHttp = parseIncludedResponse(
+      "HTTP/2 200 OK\r\nContent-Type: text/plain\r\n\r\nHTTP/1.1 200 OK\r\n\r\nfixture body",
+    );
+    expect(bodyLooksLikeHttp?.status).toBe(200);
+    expect(bodyLooksLikeHttp?.body).toBe("HTTP/1.1 200 OK\r\n\r\nfixture body");
+
+    const client = githubCliClient(async () => ({
+      stdout:
+        'HTTP/1.1 200 Connection established\r\n\r\nHTTP/2 200 OK\r\n\r\n{"full_name":"work-org/project"}',
+    }));
+    const res = await client.get("repos/work-org/project");
+    expect(res.body).toBe('{"full_name":"work-org/project"}');
   });
 
   test("cancellation terminates the gh process", async () => {
@@ -263,7 +327,11 @@ describe("GitHub watches", () => {
       await expect(
         service.create({ ...prInput, source: { kind: "github-pr", id } }, "U0ALICE"),
       ).rejects.toThrow("invalid source identifier");
-    expect(f.calls).toHaveLength(4);
+    expect(f.calls).toEqual([
+      "repos/work-org/project/pulls/42",
+      "repos/work-org/project",
+      "repos/work-org/project/issues/17",
+    ]);
     await expect(
       service.create({ ...prInput, condition: { field: "merged", equals: "false" } }, "U0ALICE"),
     ).rejects.toThrow("Unsupported condition");
@@ -287,14 +355,27 @@ describe("GitHub watches", () => {
       file(),
       githubSources(
         {
-          get: async (endpoint) =>
-            endpoint === "repos/work-org/project" ? { ...repo, owner: { type: "User" } } : f.pr(),
+          get: async () => ({ ...f.pr(), base: { repo: { ...repo, owner: { type: "User" } } } }),
         },
         ["work-org/project"],
       ),
       async () => {},
     );
     await expect(personal.create(prInput, "U0ALICE")).rejects.toThrow("organization repository");
+    const renamed = new AutomationService(
+      file(),
+      githubSources(
+        {
+          get: async () => ({
+            ...f.pr(),
+            base: { repo: { ...repo, full_name: "other-org/project" } },
+          }),
+        },
+        ["work-org/project"],
+      ),
+      async () => {},
+    );
+    await expect(renamed.create(prInput, "U0ALICE")).rejects.toThrow("organization repository");
     f.setIssue({ ...f.issue(), html_url: "https://evil.example/issues/17" });
     await expect(service.create(issueInput, "U0ALICE")).rejects.toThrow(
       "Invalid GitHub target response",

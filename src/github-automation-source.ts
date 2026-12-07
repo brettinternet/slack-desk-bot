@@ -24,9 +24,12 @@ export function githubSources(
   }
   async function read(id: string, kind: "pulls" | "issues"): Promise<Observation> {
     const { owner, repo, number } = parse(id);
-    assertOrganizationRepository(await lookup.get(`repos/${owner}/${repo}`), `${owner}/${repo}`);
-    const value = object(await lookup.get(`repos/${owner}/${repo}/${kind}/${number}`));
-    const url = `https://github.com/${owner}/${repo}/${kind === "pulls" ? "pull" : "issues"}/${number}`;
+    const fullName = `${owner}/${repo}`;
+    if (kind === "issues")
+      assertOrganizationRepository(await lookup.get(`repos/${fullName}`), fullName);
+    const value = object(await lookup.get(`repos/${fullName}/${kind}/${number}`));
+    if (kind === "pulls") assertOrganizationRepository(object(value.base).repo, fullName);
+    const url = `https://github.com/${fullName}/${kind === "pulls" ? "pull" : "issues"}/${number}`;
     if (
       value.number !== number ||
       typeof value.html_url !== "string" ||

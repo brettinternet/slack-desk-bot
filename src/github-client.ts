@@ -110,23 +110,35 @@ export async function checkGithubReadiness(execute: GhExecutor = executeGh): Pro
   }
 }
 
-function parseIncludedResponse(stdout: string): GitHubResponse | undefined {
-  const separator = /\r?\n\r?\n/.exec(stdout);
-  if (!separator) return undefined;
-  const [statusLine, ...headerLines] = stdout.slice(0, separator.index).split(/\r?\n/);
-  const status = /^HTTP\/[\d.]+ (\d{3})\b/.exec(statusLine ?? "");
-  if (!status) return undefined;
-  const headers = new Map<string, string>();
-  for (const line of headerLines) {
-    const colon = line.indexOf(":");
-    if (colon > 0)
-      headers.set(line.slice(0, colon).trim().toLowerCase(), line.slice(colon + 1).trim());
+const STATUS_LINE = /^HTTP\/[\d.]+ (\d{3})(?:[ \t]+([^\r\n]*))?$/;
+
+export function parseIncludedResponse(stdout: string): GitHubResponse | undefined {
+  let remaining = stdout;
+  while (true) {
+    const separator = /\r?\n\r?\n/.exec(remaining);
+    if (!separator) return undefined;
+    const [statusLine, ...headerLines] = remaining.slice(0, separator.index).split(/\r?\n/);
+    const statusMatch = STATUS_LINE.exec(statusLine ?? "");
+    if (!statusMatch) return undefined;
+    const status = Number(statusMatch[1]);
+    const body = remaining.slice(separator.index + separator[0].length);
+    const isProxyConnect =
+      status === 200 && (statusMatch[2] ?? "").trim().toLowerCase() === "connection established";
+    const isPreamble =
+      isProxyConnect || (status >= 100 && status < 200) || (status >= 300 && status < 400);
+    if (isPreamble && /^HTTP\/[\d.]+ \d{3}\b/.test(body)) {
+      remaining = body;
+      continue;
+    }
+    if (isProxyConnect) return undefined;
+    const headers = new Map<string, string>();
+    for (const line of headerLines) {
+      const colon = line.indexOf(":");
+      if (colon > 0)
+        headers.set(line.slice(0, colon).trim().toLowerCase(), line.slice(colon + 1).trim());
+    }
+    return { status, headers, body };
   }
-  return {
-    status: Number(status[1]),
-    headers,
-    body: stdout.slice(separator.index + separator[0].length),
-  };
 }
 
 function httpFailure(response: GitHubResponse): GitHubFailure {

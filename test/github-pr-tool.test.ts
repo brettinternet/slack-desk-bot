@@ -75,6 +75,10 @@ describe("GitHub PR reader", () => {
       { action: "file", path: "src/\nindex.ts" },
       { action: "file", path: "src/index.ts", side: "merge" },
       { action: "list", state: "open&per_page=1" },
+      { action: "checks", checkRunId: 0 },
+      { action: "checks", checkRunId: 1.5 },
+      { action: "checks", checkRunId: 101, perPage: 51 },
+      { action: "commits", perPage: 101 },
       { action: "delete" },
     ] as Partial<GitHubPrRequest>[]) {
       const { calls, result } = read(() => {
@@ -215,5 +219,304 @@ describe("GitHub PR reader", () => {
       `repos/work-org/project/commits/${HEAD}/check-runs?per_page=100&page=1`,
       `repos/work-org/project/commits/${HEAD}/status?per_page=100&page=1`,
     ]);
+  });
+
+  test("multi-page diff and file reads reuse the bounded LRU cache for the same headSha", async () => {
+    const diff = Array.from({ length: 2_000 }, (_, index) => `+line ${index}`).join("\n");
+    const fileContent = Array.from({ length: 10 }, (_, index) => `row ${index + 1}`).join("\n");
+    let currentHead = HEAD;
+    const diffFetches: string[] = [];
+    const fileFetches: string[] = [];
+    const { client, calls } = fakeClient((endpoint, accept) => {
+      if (accept === "application/vnd.github.diff") {
+        diffFetches.push(currentHead);
+        return new Raw(currentHead === HEAD ? diff : "+updated");
+      }
+      if (endpoint.includes("/contents/")) {
+        fileFetches.push(endpoint);
+        const pathMatch = /\/contents\/([^?]+)\?ref=/.exec(endpoint)!;
+        const decodedPath = decodeURIComponent(pathMatch[1]!);
+        return {
+          type: "file",
+          path: decodedPath,
+          encoding: "base64",
+          content: Buffer.from(fileContent).toString("base64"),
+          html_url: `https://github.com/work-org/project/blob/${currentHead}/${decodedPath}`,
+        };
+      }
+      return pull({ head: { sha: currentHead, ref: "feature", repo: repository } });
+    });
+    const reader = githubPrReader(client, ["work-org/project"]);
+
+    const diffPage1 = (await reader({
+      action: "diff",
+      repository: "work-org/project",
+      number: 42,
+      expectedHeadSha: HEAD,
+    })) as Record<string, any>;
+    expect(diffPage1).toMatchObject({ nextOffset: 1_500, complete: false });
+    expect(diffFetches).toEqual([HEAD]);
+    expect(calls).toHaveLength(3);
+
+    const diffPage2 = (await reader({
+      action: "diff",
+      repository: "work-org/project",
+      number: 42,
+      offset: 1_500,
+      expectedHeadSha: HEAD,
+    })) as Record<string, any>;
+    expect(diffPage2).toMatchObject({ nextOffset: null, complete: true });
+    expect(diffPage2.diff.split("\n")[0]).toBe("+line 1500");
+    // Page 2 served from cache: no second diff fetch and no assertUnchanged re-read.
+    expect(diffFetches).toEqual([HEAD]);
+    expect(calls).toHaveLength(4);
+
+    const filePage1 = (await reader({
+      action: "file",
+      repository: "work-org/project",
+      number: 42,
+      path: "src/app.ts",
+      startLine: 1,
+      lineCount: 2,
+      expectedHeadSha: HEAD,
+    })) as Record<string, any>;
+    expect(filePage1).toMatchObject({ content: "1\trow 1\n2\trow 2", nextStartLine: 3 });
+
+    const filePage2 = (await reader({
+      action: "file",
+      repository: "work-org/project",
+      number: 42,
+      path: "src/app.ts",
+      startLine: 3,
+      lineCount: 2,
+      expectedHeadSha: HEAD,
+    })) as Record<string, any>;
+    expect(filePage2).toMatchObject({ content: "3\trow 3\n4\trow 4", nextStartLine: 5 });
+    expect(fileFetches).toEqual([`repos/work-org/project/contents/src/app.ts?ref=${HEAD}`]);
+
+    // Head SHA change invalidates expectedHeadSha and misses cache when unpinned.
+    currentHead = NEXT_HEAD;
+    await expect(
+      reader({
+        action: "diff",
+        repository: "work-org/project",
+        number: 42,
+        offset: 0,
+        expectedHeadSha: HEAD,
+      }),
+    ).rejects.toThrow("PR head changed");
+    const updatedDiff = (await reader({
+      action: "diff",
+      repository: "work-org/project",
+      number: 42,
+    })) as Record<string, any>;
+    expect(updatedDiff).toMatchObject({ headSha: NEXT_HEAD, diff: "+updated", complete: true });
+    expect(diffFetches).toEqual([HEAD, NEXT_HEAD]);
+
+    // Exceeding the 32-entry LRU capacity evicts the least-recently-used file.
+    currentHead = HEAD;
+    for (let i = 0; i < 33; i++) {
+      await reader({
+        action: "file",
+        repository: "work-org/project",
+        number: 42,
+        path: `src/f${i}.ts`,
+        startLine: 1,
+        lineCount: 1,
+      });
+    }
+    const fetchesBeforeReRead = fileFetches.length;
+    await reader({
+      action: "file",
+      repository: "work-org/project",
+      number: 42,
+      path: "src/app.ts",
+      startLine: 1,
+      lineCount: 1,
+    });
+    expect(fileFetches.length).toBe(fetchesBeforeReRead + 1);
+  });
+
+  test("commits action lists PR commits with completeness metadata and validates responses", async () => {
+    const commitSha = "d".repeat(40);
+    const result = (await read(
+      (endpoint) =>
+        endpoint.includes("/commits?")
+          ? new Raw(
+              JSON.stringify([
+                {
+                  sha: commitSha,
+                  html_url: `https://github.com/work-org/project/commit/${commitSha}`,
+                  author: { login: "alice" },
+                  committer: { login: "alice" },
+                  commit: {
+                    message: "feat: add cache",
+                    author: { name: "Alice", date: "2026-01-01T00:00:00Z" },
+                    committer: { name: "Alice", date: "2026-01-01T00:00:00Z" },
+                  },
+                },
+              ]),
+              '<https://api.github.com/x?page=2>; rel="next"',
+            )
+          : pull({ commits: 2 }),
+      { action: "commits", perPage: 1 },
+    ).result) as Record<string, any>;
+
+    expect(result).toMatchObject({
+      headSha: HEAD,
+      page: 1,
+      nextPage: 2,
+      totalCommits: 2,
+      complete: false,
+      commits: [
+        {
+          sha: commitSha,
+          message: "feat: add cache",
+          author: "alice",
+          authoredAt: "2026-01-01T00:00:00Z",
+          committer: "alice",
+          committedAt: "2026-01-01T00:00:00Z",
+          url: `https://github.com/work-org/project/commit/${commitSha}`,
+        },
+      ],
+    });
+    expect(result.incomplete.join("\n")).toContain("request page 2");
+
+    await expect(
+      read(
+        (endpoint) =>
+          endpoint.includes("/commits?")
+            ? [
+                {
+                  sha: commitSha,
+                  html_url: `https://github.com/other-org/project/commit/${commitSha}`,
+                  commit: { message: "bad" },
+                },
+              ]
+            : pull(),
+        { action: "commits" },
+      ).result,
+    ).rejects.toThrow("Invalid GitHub commit response");
+  });
+
+  test("checks fetches bounded annotations for failing check runs and supports checkRunId pagination", async () => {
+    const { calls, result } = read(
+      (endpoint) => {
+        if (endpoint.includes(`/commits/${HEAD}/check-runs`)) {
+          return {
+            total_count: 2,
+            check_runs: [
+              {
+                id: 101,
+                name: "typecheck",
+                status: "completed",
+                head_sha: HEAD,
+                conclusion: "failure",
+                output: { title: "Process completed with exit code 1", annotations_count: 12 },
+              },
+              {
+                id: 102,
+                name: "lint",
+                status: "completed",
+                head_sha: HEAD,
+                conclusion: "success",
+                output: { title: "Passed", annotations_count: 1 },
+              },
+            ],
+          };
+        }
+        if (endpoint.includes(`/commits/${HEAD}/status`)) {
+          return { sha: HEAD, state: "failure", total_count: 0, statuses: [], repository };
+        }
+        if (endpoint === "repos/work-org/project/check-runs/101/annotations?per_page=10&page=1") {
+          return new Raw(
+            JSON.stringify([
+              {
+                path: "src/app.ts",
+                start_line: 12,
+                end_line: 12,
+                annotation_level: "failure",
+                title: "TS2322",
+                message: "Type 'string' is not assignable to type 'number'.",
+              },
+            ]),
+            '<https://api.github.com/x?page=2>; rel="next"',
+          );
+        }
+        return pull();
+      },
+      { action: "checks" },
+    );
+
+    const summary = (await result) as Record<string, any>;
+    expect(summary.complete).toBe(false);
+    expect(summary.checkRuns.items[0]).toMatchObject({
+      id: 101,
+      annotationsCount: 12,
+      annotations: [
+        {
+          path: "src/app.ts",
+          startLine: 12,
+          endLine: 12,
+          level: "failure",
+          title: "TS2322",
+          message: "Type 'string' is not assignable to type 'number'.",
+        },
+      ],
+    });
+    expect(summary.checkRuns.items[1].annotations).toBeUndefined();
+    expect(summary.incomplete.join("\n")).toContain("checkRunId=101");
+    expect(calls).not.toContain(
+      "repos/work-org/project/check-runs/102/annotations?per_page=10&page=1",
+    );
+
+    // Explicit pagination for a specific checkRunId validates head_sha.
+    const paged = (await read(
+      (endpoint) => {
+        if (endpoint === "repos/work-org/project/check-runs/101") {
+          return {
+            id: 101,
+            name: "typecheck",
+            status: "completed",
+            conclusion: "failure",
+            head_sha: HEAD,
+            html_url: "https://github.com/work-org/project/runs/101",
+          };
+        }
+        if (endpoint === "repos/work-org/project/check-runs/101/annotations?per_page=20&page=2") {
+          return [
+            {
+              path: "src/app.ts",
+              start_line: 45,
+              end_line: 45,
+              annotation_level: "failure",
+              title: "TS2304",
+              message: "Cannot find name 'foo'.",
+            },
+          ];
+        }
+        return pull();
+      },
+      { action: "checks", checkRunId: 101, page: 2 },
+    ).result) as Record<string, any>;
+    expect(paged).toMatchObject({
+      checkRunId: 101,
+      page: 2,
+      nextPage: null,
+      complete: true,
+      annotations: [{ path: "src/app.ts", startLine: 45, title: "TS2304" }],
+    });
+
+    await expect(
+      read(
+        (endpoint) =>
+          endpoint === "repos/work-org/project/check-runs/101"
+            ? { id: 101, head_sha: NEXT_HEAD }
+            : endpoint.includes("/annotations")
+              ? []
+              : pull(),
+        { action: "checks", checkRunId: 101 },
+      ).result,
+    ).rejects.toThrow("Invalid GitHub check run response");
   });
 });
