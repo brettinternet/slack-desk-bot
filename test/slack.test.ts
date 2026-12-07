@@ -79,7 +79,7 @@ class MockSlackApp {
       delete: mock(async () => ({})),
       getPermalink: mock(async () => ({ permalink: "https://example.slack.com/thread" })),
     },
-    reactions: { add: mock(async () => ({})) },
+    reactions: { add: mock(async () => ({})), remove: mock(async () => ({})) },
     files: {
       info: mock(async () => ({ ok: true })),
       uploadV2: mock(async (_options: Record<string, unknown>) => ({ ok: true })),
@@ -891,8 +891,17 @@ describe("SlackAgent transport", () => {
       client: slack,
     });
 
-    expect(slack.reactions.add).not.toHaveBeenCalled();
-    expect(slack.reactions.remove).not.toHaveBeenCalled();
+    expect(slack.reactions.add).toHaveBeenCalledTimes(1);
+    expect(slack.reactions.add).toHaveBeenCalledWith({
+      channel: "C1",
+      timestamp: "6",
+      name: "eyes",
+    });
+    expect(slack.reactions.remove).toHaveBeenCalledWith({
+      channel: "C1",
+      timestamp: "6",
+      name: "eyes",
+    });
   });
 
   test("resolves conversation identity, participants, and bounded history", async () => {
@@ -1602,8 +1611,16 @@ describe("SlackAgent transport", () => {
       text: "response",
     });
     expect(slack.chat.update).not.toHaveBeenCalled();
-    expect(slack.reactions.add).not.toHaveBeenCalled();
-    expect(slack.reactions.remove).not.toHaveBeenCalled();
+    expect(slack.reactions.add).toHaveBeenCalledWith({
+      channel: "C1",
+      timestamp: "1",
+      name: "eyes",
+    });
+    expect(slack.reactions.remove).toHaveBeenCalledWith({
+      channel: "C1",
+      timestamp: "1",
+      name: "eyes",
+    });
   });
 
   test("logs request metadata and tool count without prompt contents", async () => {
@@ -2508,7 +2525,12 @@ describe("SlackAgent transport", () => {
     expect(slack.chat.postMessage).not.toHaveBeenCalledWith(
       expect.objectContaining({ text: "You are not authorized to use this agent." }),
     );
-    expect(slack.reactions.add).not.toHaveBeenCalled();
+    expect(slack.reactions.add.mock.calls).toEqual([
+      [{ channel: "C1", timestamp: "10", name: "eyes" }],
+    ]);
+    expect(slack.reactions.remove.mock.calls).toEqual([
+      [{ channel: "C1", timestamp: "10", name: "eyes" }],
+    ]);
     expect(operatorLogs).toEqual([]);
   });
 
@@ -2740,9 +2762,18 @@ describe("SlackAgent transport", () => {
     expect(slack.reactions.add).toHaveBeenCalledWith({
       channel: "C1",
       timestamp: "2",
+      name: "eyes",
+    });
+    expect(slack.reactions.add).toHaveBeenCalledWith({
+      channel: "C1",
+      timestamp: "2",
       name: "x",
     });
-    expect(slack.reactions.remove).not.toHaveBeenCalled();
+    expect(slack.reactions.remove).toHaveBeenCalledWith({
+      channel: "C1",
+      timestamp: "2",
+      name: "eyes",
+    });
     expect(records).toHaveLength(1);
     expect(records[0]).toMatchObject({
       request_id: "E_FAILURE",
@@ -3317,7 +3348,11 @@ describe("SlackAgent transport", () => {
 
     expect(slack.chat.postMessage).not.toHaveBeenCalled();
     expect(slack.chat.update).not.toHaveBeenCalled();
-    expect(slack.reactions.add).not.toHaveBeenCalled();
+    expect(slack.reactions.add).toHaveBeenCalledWith({
+      channel: "D1",
+      timestamp: "5",
+      name: "eyes",
+    });
     expect(slack.reactions.remove).not.toHaveBeenCalled();
 
     result.resolve("response");
@@ -3329,8 +3364,12 @@ describe("SlackAgent transport", () => {
       thread_ts: undefined,
       text: "response",
     });
-    expect(slack.reactions.add).not.toHaveBeenCalled();
-    expect(slack.reactions.remove).not.toHaveBeenCalled();
+    expect(slack.reactions.add).toHaveBeenCalledTimes(1);
+    expect(slack.reactions.remove).toHaveBeenCalledWith({
+      channel: "D1",
+      timestamp: "5",
+      name: "eyes",
+    });
   });
 
   test("does not let a failure reaction error mask the error response", async () => {
@@ -3416,6 +3455,240 @@ describe("SlackAgent transport", () => {
       },
     );
   });
+
+  test("adds and removes the working reaction across success, failure, cancellation, timeout, budget, and delivery exits", async () => {
+    const outcomes: Array<{
+      name: string;
+      run: () => Promise<string>;
+      failDelivery?: boolean;
+      expectFailureReaction: boolean;
+    }> = [
+      {
+        name: "success",
+        run: async () => "done",
+        expectFailureReaction: false,
+      },
+      {
+        name: "unexpected_error",
+        run: async () => {
+          throw new Error("boom");
+        },
+        expectFailureReaction: true,
+      },
+      {
+        name: "cancelled",
+        run: async () => {
+          throw new AgentCancelledError();
+        },
+        expectFailureReaction: true,
+      },
+      {
+        name: "agent_timeout",
+        run: async () => {
+          throw new AgentTimeoutError();
+        },
+        expectFailureReaction: true,
+      },
+      {
+        name: "queue_timeout",
+        run: async () => {
+          throw new QueueWaitTimeoutError();
+        },
+        expectFailureReaction: true,
+      },
+      {
+        name: "budget_abort",
+        run: async () => {
+          throw new AgentBudgetExceededError("tool_budget");
+        },
+        expectFailureReaction: true,
+      },
+      {
+        name: "delivery_failure",
+        run: async () => "done",
+        failDelivery: true,
+        expectFailureReaction: true,
+      },
+    ];
+
+    for (const [index, entry] of outcomes.entries()) {
+      const gate = deferred<void>();
+      const run = mock(async () => {
+        await gate.promise;
+        return entry.run();
+      });
+      const agent = new SlackAgent({
+        botToken: "xoxb-test",
+        appToken: "xapp-test",
+        allowedUserIds: new Set(["U_ALLOWED"]),
+        agent: backend(run),
+        random: () => 0,
+        operatorLog: () => {},
+      });
+      app.client.emoji.list.mockImplementationOnce(async () => ({
+        emoji: { ship_it: "https://example.com/ship-it.png" },
+      }));
+      await agent.start();
+      const slack = client();
+      if (entry.failDelivery) {
+        slack.chat.postMessage.mockImplementation(async () => {
+          throw new Error("post unavailable");
+        });
+      }
+      const ts = `${index + 1}`;
+      const handling = app.handlers.get("app_mention")!({
+        body: { event_id: `E_WORK_${entry.name}` },
+        event: { user: "U_ALLOWED", text: "work", channel: "C1", ts },
+        client: slack,
+      });
+      await Bun.sleep(0);
+
+      expect(slack.reactions.add.mock.calls).toEqual([
+        [{ channel: "C1", timestamp: ts, name: "eyes" }],
+      ]);
+      expect(slack.reactions.remove).not.toHaveBeenCalled();
+
+      gate.resolve();
+      await handling;
+
+      expect(slack.reactions.remove.mock.calls).toEqual([
+        [{ channel: "C1", timestamp: ts, name: "eyes" }],
+      ]);
+      if (entry.expectFailureReaction) {
+        expect(slack.reactions.add).toHaveBeenCalledWith({
+          channel: "C1",
+          timestamp: ts,
+          name: "x",
+        });
+      } else {
+        expect(slack.reactions.add).toHaveBeenCalledWith({
+          channel: "C1",
+          timestamp: ts,
+          name: "ship_it",
+        });
+      }
+    }
+  });
+
+  test("never fails or delays execution or delivery when working reaction calls fail or hang", async () => {
+    const run = mock(async () => "response");
+    createAgent(run);
+
+    // 1. Failing reactions.add does not fail delivery or invoke reactions.remove.
+    const addFailSlack = client();
+    addFailSlack.reactions.add.mockImplementation(async () => {
+      throw new Error("missing_scope");
+    });
+    await app.handlers.get("app_mention")!({
+      body: { event_id: "E_WORK_ADD_FAIL" },
+      event: { user: "U_ALLOWED", text: "request", channel: "C1", ts: "1" },
+      client: addFailSlack,
+    });
+    expect(addFailSlack.chat.postMessage).toHaveBeenCalledWith({
+      channel: "C1",
+      thread_ts: "1",
+      text: "response",
+    });
+    expect(addFailSlack.reactions.remove).not.toHaveBeenCalled();
+
+    // 2. Failing reactions.remove does not fail delivery.
+    const removeFailSlack = client();
+    removeFailSlack.reactions.remove.mockImplementation(async () => {
+      throw new Error("no_reaction");
+    });
+    await app.handlers.get("app_mention")!({
+      body: { event_id: "E_WORK_REMOVE_FAIL" },
+      event: { user: "U_ALLOWED", text: "request", channel: "C1", ts: "2" },
+      client: removeFailSlack,
+    });
+    expect(removeFailSlack.chat.postMessage).toHaveBeenCalledWith({
+      channel: "C1",
+      thread_ts: "2",
+      text: "response",
+    });
+    expect(removeFailSlack.reactions.remove).toHaveBeenCalledWith({
+      channel: "C1",
+      timestamp: "2",
+      name: "eyes",
+    });
+
+    // 3. Pending reactions.add never delays execution or delivery, and still cleans up once resolved.
+    const addGate = deferred<Record<string, unknown>>();
+    const slowAddSlack = client();
+    slowAddSlack.reactions.add.mockImplementation(() => addGate.promise);
+    await app.handlers.get("app_mention")!({
+      body: { event_id: "E_WORK_SLOW_ADD" },
+      event: { user: "U_ALLOWED", text: "request", channel: "C1", ts: "3" },
+      client: slowAddSlack,
+    });
+    expect(slowAddSlack.chat.postMessage).toHaveBeenCalledWith({
+      channel: "C1",
+      thread_ts: "3",
+      text: "response",
+    });
+    expect(slowAddSlack.reactions.remove).not.toHaveBeenCalled();
+    addGate.resolve({ ok: true });
+    await Bun.sleep(0);
+    expect(slowAddSlack.reactions.remove).toHaveBeenCalledWith({
+      channel: "C1",
+      timestamp: "3",
+      name: "eyes",
+    });
+
+    // 4. Pending reactions.remove never delays delivery or handler completion.
+    const removeGate = deferred<Record<string, unknown>>();
+    const slowRemoveSlack = client();
+    slowRemoveSlack.reactions.remove.mockImplementation(() => removeGate.promise);
+    await app.handlers.get("app_mention")!({
+      body: { event_id: "E_WORK_SLOW_REMOVE" },
+      event: { user: "U_ALLOWED", text: "request", channel: "C1", ts: "4" },
+      client: slowRemoveSlack,
+    });
+    expect(slowRemoveSlack.chat.postMessage).toHaveBeenCalledWith({
+      channel: "C1",
+      thread_ts: "4",
+      text: "response",
+    });
+    expect(slowRemoveSlack.reactions.remove).toHaveBeenCalledWith({
+      channel: "C1",
+      timestamp: "4",
+      name: "eyes",
+    });
+    removeGate.resolve({ ok: true });
+  });
+
+  test("does not add a working reaction for admission-rejected, status, or cancel requests", async () => {
+    const run = mock(async () => "response");
+    const admit = mock(() => {
+      throw new RequesterLimitError();
+    });
+    new SlackAgent({
+      botToken: "xoxb-test",
+      appToken: "xapp-test",
+      allowedUserIds: new Set(["U_ALLOWED"]),
+      agent: { ...backend(run), admit },
+    });
+    const slack = client();
+
+    await app.handlers.get("app_mention")!({
+      body: { event_id: "E_ADMIT_REJECTED" },
+      event: { user: "U_ALLOWED", text: "request", channel: "C1", ts: "1" },
+      client: slack,
+    });
+    await app.handlers.get("app_mention")!({
+      body: { event_id: "E_STATUS_CMD" },
+      event: { user: "U_ALLOWED", text: "!status", channel: "C1", ts: "2" },
+      client: slack,
+    });
+    await app.handlers.get("app_mention")!({
+      body: { event_id: "E_CANCEL_CMD" },
+      event: { user: "U_ALLOWED", text: "!cancel", channel: "C1", ts: "3" },
+      client: slack,
+    });
+
+    expect(slack.reactions.add).not.toHaveBeenCalled();
+    expect(slack.reactions.remove).not.toHaveBeenCalled();
+  });
 });
 
 describe("SlackAgent abuse gate", () => {
@@ -3482,7 +3755,19 @@ describe("SlackAgent abuse gate", () => {
     await send("U_ALLOWED", prompt);
     expect(run).toHaveBeenCalledTimes(1);
     expect(run.mock.calls[0]![0].budget).toEqual(standard);
+    expect(slack.reactions.add).toHaveBeenCalledWith({
+      channel: "D_U_ALLOWED",
+      timestamp: "5.0",
+      name: "eyes",
+    });
+    expect(slack.reactions.remove).toHaveBeenCalledWith({
+      channel: "D_U_ALLOWED",
+      timestamp: "5.0",
+      name: "eyes",
+    });
     slack.chat.postMessage.mockClear();
+    slack.reactions.add.mockClear();
+    slack.reactions.remove.mockClear();
     await send("U_ALLOWED", `${prompt}!`);
     await send("U_ALLOWED", prompt.toLowerCase());
     await send("U_ALLOWED", "Do exhaustive research on every CI provider and compare them", [
@@ -3494,6 +3779,7 @@ describe("SlackAgent abuse gate", () => {
     ]);
     expect(slack.reactions.add).toHaveBeenCalledTimes(1);
     expect(slack.reactions.add.mock.calls[0]![0]).toMatchObject({ name: "x" });
+    expect(slack.reactions.remove).not.toHaveBeenCalled();
 
     expect(slack.files.info).not.toHaveBeenCalled();
     expect(admit).toHaveBeenCalledTimes(1);

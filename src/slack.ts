@@ -93,6 +93,7 @@ export class SlackAuthenticationError extends Error {
 const MAX_CONCURRENT_RESPONSES = 8;
 const MAX_CHAT_RETRY_AFTER_SECONDS = 60;
 const MISSING_CONVERSATION_TTL_MS = 60_000;
+const WORKING_REACTION = "eyes";
 const WORKSPACE_REACTION_PROBABILITY = 0.2;
 const DEFAULT_CATCH_UP_LOOKBACK_MS = 24 * 60 * 60 * 1_000;
 const DEFAULT_CATCH_UP_COOLDOWN_MS = 5 * 60 * 1_000;
@@ -1226,9 +1227,11 @@ export class SlackAgent {
     return value;
   }
 
-  private async bestEffortSlackOperation<T>(operation: Promise<T>): Promise<T | undefined> {
+  private async bestEffortSlackOperation<T>(
+    operation: Promise<T> | (() => Promise<T>),
+  ): Promise<T | undefined> {
     try {
-      return await this.slackOperation(operation);
+      return await this.slackOperation(typeof operation === "function" ? operation() : operation);
     } catch {
       return undefined;
     }
@@ -1511,11 +1514,54 @@ export class SlackAgent {
   ): Promise<void> {
     const startedAt = performance.now();
     const status = this.createRequestStatus();
-    const execution = await this.executeRequest(client, message, command, admission, status);
-    if (execution.outcome !== "success" && !execution.budgetExceeded) message.forgetDuplicate?.();
-    const delivery = await this.deliverRequest(client, message, execution);
+    const agentCommand = command?.kind === "agent" ? command.command : undefined;
+    const finishWorkingReaction =
+      agentCommand === "status" || agentCommand === "cancel"
+        ? undefined
+        : this.startWorkingReaction(client, message);
+    let execution: ExecutionResult;
+    let delivery: DeliveryResult;
+    try {
+      execution = await this.executeRequest(client, message, command, admission, status);
+      if (execution.outcome !== "success" && !execution.budgetExceeded) message.forgetDuplicate?.();
+      delivery = await this.deliverRequest(client, message, execution);
+    } finally {
+      finishWorkingReaction?.();
+    }
     this.updateThreadAttention(message, execution, delivery);
     this.recordRequest(message, status, execution, delivery, startedAt);
+  }
+
+  private startWorkingReaction(client: App["client"], message: InboundSlackMessage): () => void {
+    let finished = false;
+    let added = false;
+    let removed = false;
+    const remove = () => {
+      if (removed) return;
+      removed = true;
+      void this.bestEffortSlackOperation(() =>
+        client.reactions.remove({
+          channel: message.channel,
+          timestamp: message.messageTs,
+          name: WORKING_REACTION,
+        }),
+      );
+    };
+    void this.bestEffortSlackOperation(() =>
+      client.reactions.add({
+        channel: message.channel,
+        timestamp: message.messageTs,
+        name: WORKING_REACTION,
+      }),
+    ).then((result) => {
+      if (result === undefined) return;
+      added = true;
+      if (finished) remove();
+    });
+    return () => {
+      finished = true;
+      if (added) remove();
+    };
   }
 
   private updateThreadAttention(
