@@ -1,11 +1,11 @@
 ---
 id: SDB-60
 title: Enforce startup credential-isolation checks, expand sensitive path rules, and harden LaunchAgent env loading
-status: todo
+status: in-progress
 priority: high
 labels: [security, config]
 created: 2026-12-07T17:20:34Z
-updated: 2026-12-07T17:20:34Z
+updated: 2026-12-07T17:45:00Z
 ---
 
 Three configuration and deployment safety checks are either doctor-only, incomplete, or execute configuration as shell code:
