@@ -49,7 +49,7 @@ SLACK_AGENT_BACKEND=pi
 
 Model settings, `models.json`, and `auth.json` come from the Pi agent directory shown by `task doctor`. Its extensions, skills, and prompt templates are not loaded. Tools are limited by `SLACK_AGENT_MODE` and `SLACK_AGENT_COMMAND_MODE`, checked again on every call.
 
-Pi-only features: reading thread history on demand, DMing people, schedules, watches, the GitHub PR tool, brokered commands, and MCP context.
+Pi runs in-process with direct tool extensions. Claude and Codex get the same request-scoped bot tools (thread history, DMs, schedules, watches, GitHub PRs, brokered commands, and MCP context) through an ephemeral, turn-scoped internal MCP capability bridge without receiving raw service credentials or `control.sock` access.
 
 ### Codex
 
@@ -89,13 +89,14 @@ Runs `claude -p --output-format stream-json` with its own config dir, inherited 
 
 ### Comparison
 
-|                       | Pi  | Codex | Claude |
-| --------------------- | --- | ----- | ------ |
-| Read-write mode       | Yes | No    | Yes    |
-| Text attachments      | Yes | Yes   | Yes    |
-| Image attachments     | Yes | No    | No     |
-| Linux container       | Yes | No    | No     |
-| MCP context, brokered | Yes | No    | No     |
+|                                            | Pi  | Codex | Claude |
+| ------------------------------------------ | --- | ----- | ------ |
+| Read-write mode                            | Yes | No    | Yes    |
+| Text attachments                           | Yes | Yes   | Yes    |
+| Image attachments                          | Yes | No    | No     |
+| Linux container                            | Yes | No    | No     |
+| Thread history, DMs, schedules, watches    | Yes | Yes   | Yes    |
+| Brokered commands, GitHub PRs, MCP context | Yes | Yes   | Yes    |
 
 ## Using it in Slack
 
@@ -130,7 +131,7 @@ Acknowledgements, side chatter, and messages addressed to others are ignored.
 
 **Catch-up.** After downtime the bot answers missed DMs, mentions, and thread requests from the last 24 hours (up to 10 messages from 25 conversations), skipping anything already answered. The first launch answers nothing old.
 
-**Extras (Pi).** Asks like these work:
+**Extras.** Asks like these work across Pi, Claude, and Codex:
 
 ```text
 @bot catch me up on this thread
@@ -190,7 +191,7 @@ gh auth login && gh auth status --hostname github.com
 
 Run `gh` as the service's OS user with the same `GH_CONFIG_DIR`, kept outside `SLACK_AGENT_CWD`. Containers include `gh` but need an authenticated config mounted for the `bun` user.
 
-This enables GitHub watches and the read-only `github_pr` tool. It reads PR metadata, diffs, files, checks, comments, reviews, and file contents at base or head, all pinned to the head SHA. It can't comment, review, merge, or fetch, so reviews stay in Slack. Pi only supplies a repo, PR number, and validated paging/path arguments.
+This enables GitHub watches and the read-only `github_pr` tool. It reads PR metadata, diffs, files, checks, comments, reviews, and file contents at base or head, all pinned to the head SHA. It can't comment, review, merge, or fetch, so reviews stay in Slack. The agent only supplies a repo, PR number, and validated paging/path arguments.
 
 > [!WARNING]
 > The `gh` login may reach personal repos. Only the app allowlist and an org-ownership check limit what gets requested. That isn't credential-level isolation.

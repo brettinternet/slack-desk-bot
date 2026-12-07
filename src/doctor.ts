@@ -25,12 +25,14 @@ import { checkGithubReadiness } from "./github-client.ts";
 import {
   codexProcessEnvironment,
   codexSandboxProfile,
+  codexSupportsMcpBridge,
   codexSupportsSystemPrompt,
   defaultCodexHome,
 } from "./codex-backend.ts";
 import {
   claudeProcessEnvironment,
   claudeSandboxProfile,
+  claudeSupportsMcpBridge,
   claudeSupportsSystemPrompt,
   defaultClaudeHome,
 } from "./claude-backend.ts";
@@ -370,6 +372,8 @@ interface CliReadinessSpec {
   env(home: string): NodeJS.ProcessEnv;
   helpArgs: readonly string[];
   supportsSystemPrompt(help: string): boolean;
+  supportsMcpBridge(help: string): boolean;
+  mcpBridgeUnsupportedMessage: string;
   authArgs: readonly string[];
   missingAuthMessage(home: string): string;
   sandboxProfile(config: Config, home: string, executable: string): string;
@@ -419,16 +423,27 @@ async function checkCliReadiness(
   } catch {
     throw new Error(`${spec.cliLabel} could not be executed; verify ${spec.executableEnvVar}`);
   }
+  const requiresMcpBridge = Boolean(
+    config.agentCommandMode === "brokered" || config.mcp || config.github,
+  );
   let systemPromptSupported = true;
-  if (config.instructions) {
+  if (config.instructions || requiresMcpBridge) {
+    let helpOutput: string | undefined;
     try {
-      const help = await run(executable, spec.helpArgs, {
-        timeout: 10_000,
-        env: environment,
-      });
-      systemPromptSupported = spec.supportsSystemPrompt(help.stdout);
+      helpOutput = (
+        await run(executable, spec.helpArgs, {
+          timeout: 10_000,
+          env: environment,
+        })
+      ).stdout;
     } catch {
-      systemPromptSupported = false;
+      helpOutput = undefined;
+    }
+    if (config.instructions) {
+      systemPromptSupported = helpOutput !== undefined && spec.supportsSystemPrompt(helpOutput);
+    }
+    if (requiresMcpBridge && (helpOutput === undefined || !spec.supportsMcpBridge(helpOutput))) {
+      throw new Error(spec.mcpBridgeUnsupportedMessage);
     }
   }
   try {
@@ -467,6 +482,9 @@ const CODEX_READINESS: CliReadinessSpec = {
   env: codexProcessEnvironment,
   helpArgs: ["exec", "--help"],
   supportsSystemPrompt: codexSupportsSystemPrompt,
+  supportsMcpBridge: codexSupportsMcpBridge,
+  mcpBridgeUnsupportedMessage:
+    "Codex CLI does not support --config/-c overrides required for the internal MCP capability bridge",
   authArgs: ["login", "status"],
   missingAuthMessage: (home) =>
     `Codex authentication is missing; run \`CODEX_HOME=${home} codex login\``,
@@ -490,6 +508,9 @@ const CLAUDE_READINESS: CliReadinessSpec = {
   env: claudeProcessEnvironment,
   helpArgs: ["--help"],
   supportsSystemPrompt: claudeSupportsSystemPrompt,
+  supportsMcpBridge: claudeSupportsMcpBridge,
+  mcpBridgeUnsupportedMessage:
+    "Claude Code CLI does not support --mcp-config and --strict-mcp-config required for the internal MCP capability bridge",
   authArgs: ["auth", "status"],
   missingAuthMessage: (home) =>
     `Claude Code authentication is missing; run \`CLAUDE_CONFIG_DIR=${home} claude auth login\``,

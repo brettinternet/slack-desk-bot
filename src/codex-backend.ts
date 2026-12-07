@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { prepareTextPrompt } from "./agent-prompt.ts";
 import {
@@ -7,6 +8,13 @@ import {
   type CliBackendOptions,
   type SandboxedCliBackendSpec,
 } from "./cli-backend.ts";
+import {
+  CAPABILITY_BRIDGE_SERVER_NAME,
+  CAPABILITY_BRIDGE_TOKEN_ENV_VAR,
+  hasTurnCapabilities,
+  startTurnCapabilityBridge,
+  type TurnCapabilityBridge,
+} from "./capability-bridge.ts";
 import { runSandboxedJsonl } from "./cli-process.ts";
 import { seatbeltProfile, writeVerifiedPolicyFile } from "./seatbelt.ts";
 import type { AgentAttachment, AgentRequest, AgentRunObserver, TurnUsage } from "./agent.ts";
@@ -31,8 +39,14 @@ export function codexSandboxProfile(
   workspace: string,
   codexHome: string,
   executable: string,
+  bridgeOptions?: { allowedLoopbackPort?: number },
 ): string {
-  return seatbeltProfile({ workspace, home: codexHome, executable });
+  return seatbeltProfile({
+    workspace,
+    home: codexHome,
+    executable,
+    allowedLoopbackPort: bridgeOptions?.allowedLoopbackPort,
+  });
 }
 
 export function prepareCodexPrompt(
@@ -52,27 +66,50 @@ export function defaultCodexHome(workspace: string): string {
   return defaultCliBackendHome("codex", workspace);
 }
 
-export function codexProcessEnvironment(home: string): NodeJS.ProcessEnv {
+function appendLoopbackNoProxy(existing: string | undefined): string {
+  const entries = (existing ?? "")
+    .split(",")
+    .map((value) => value.trim())
+    .filter(Boolean);
+  for (const host of ["127.0.0.1", "localhost"]) {
+    if (!entries.includes(host)) entries.push(host);
+  }
+  return entries.join(",");
+}
+
+export function codexProcessEnvironment(
+  home: string,
+  options?: { bridgeToken?: string },
+): NodeJS.ProcessEnv {
   return {
     CODEX_HOME: home,
     HOME: home,
     LANG: process.env.LANG,
     LC_ALL: process.env.LC_ALL,
-    NO_PROXY: process.env.NO_PROXY,
+    NO_PROXY: options?.bridgeToken
+      ? appendLoopbackNoProxy(process.env.NO_PROXY)
+      : process.env.NO_PROXY,
     PATH: process.env.PATH,
     SSL_CERT_DIR: process.env.SSL_CERT_DIR,
     SSL_CERT_FILE: process.env.SSL_CERT_FILE,
     TMPDIR: join(home, "tmp"),
     http_proxy: process.env.http_proxy,
     https_proxy: process.env.https_proxy,
-    no_proxy: process.env.no_proxy,
+    no_proxy: options?.bridgeToken
+      ? appendLoopbackNoProxy(process.env.no_proxy)
+      : process.env.no_proxy,
     HTTP_PROXY: process.env.HTTP_PROXY,
     HTTPS_PROXY: process.env.HTTPS_PROXY,
+    ...(options?.bridgeToken ? { [CAPABILITY_BRIDGE_TOKEN_ENV_VAR]: options.bridgeToken } : {}),
   };
 }
 
 export function codexSupportsSystemPrompt(help: string): boolean {
   return help.includes("--config") || help.includes("-c, ");
+}
+
+export function codexSupportsMcpBridge(help: string): boolean {
+  return codexSupportsSystemPrompt(help);
 }
 
 function extractCodexUsage(event: Record<string, unknown>): TurnUsage | undefined {
@@ -129,21 +166,11 @@ export class CodexBackend extends SandboxedCliBackend<StoredConversation> {
       request.attachments,
       this.systemPromptSupported ? undefined : this.options.instructions,
     );
-    const common = [
-      "--json",
-      ...(this.options.instructions && this.systemPromptSupported
-        ? ["-c", `developer_instructions=${JSON.stringify(this.options.instructions)}`]
-        : []),
-      "-c",
-      'shell_environment_policy.inherit="none"',
-      "--skip-git-repo-check",
-      "--ignore-user-config",
-      "--ignore-rules",
-    ];
-    const codexArguments = existing
-      ? ["exec", "resume", ...common, "-c", 'sandbox_mode="read-only"', existing.threadId, "-"]
-      : ["exec", ...common, "--sandbox", "read-only", "-"];
     this.prepareRunEnvironment();
+
+    let bridge: TurnCapabilityBridge | undefined;
+    const turnFiles: string[] = [];
+    let sandboxPath = this.sandboxPath;
 
     let threadId = existing?.threadId;
     let finalResponse = "";
@@ -154,12 +181,58 @@ export class CodexBackend extends SandboxedCliBackend<StoredConversation> {
     let turnError: string | undefined;
     const streamedCharsByItem = new Map<string, number>();
     try {
+      if (hasTurnCapabilities(request, this.options.capabilities)) {
+        bridge = await startTurnCapabilityBridge(
+          this.workspace,
+          request,
+          this.options.capabilities,
+          observer,
+        );
+      }
+      if (bridge) {
+        this.activeBridges.add(bridge);
+        const turnId = randomUUID();
+        sandboxPath = join(this.turnsDir, `${turnId}.sandbox.sb`);
+        turnFiles.push(sandboxPath);
+        writeVerifiedPolicyFile(
+          sandboxPath,
+          codexSandboxProfile(this.workspace, this.home, this.executable, {
+            allowedLoopbackPort: bridge.port,
+          }),
+        );
+      }
+
+      const common = [
+        "--json",
+        ...(this.options.instructions && this.systemPromptSupported
+          ? ["-c", `developer_instructions=${JSON.stringify(this.options.instructions)}`]
+          : []),
+        ...(bridge
+          ? [
+              "-c",
+              `mcp_servers.${CAPABILITY_BRIDGE_SERVER_NAME}.url=${JSON.stringify(bridge.url)}`,
+              "-c",
+              `mcp_servers.${CAPABILITY_BRIDGE_SERVER_NAME}.bearer_token_env_var=${JSON.stringify(CAPABILITY_BRIDGE_TOKEN_ENV_VAR)}`,
+              "-c",
+              `mcp_servers.${CAPABILITY_BRIDGE_SERVER_NAME}.enabled=true`,
+            ]
+          : []),
+        "-c",
+        'shell_environment_policy.inherit="none"',
+        "--skip-git-repo-check",
+        "--ignore-user-config",
+        "--ignore-rules",
+      ];
+      const codexArguments = existing
+        ? ["exec", "resume", ...common, "-c", 'sandbox_mode="read-only"', existing.threadId, "-"]
+        : ["exec", ...common, "--sandbox", "read-only", "-"];
+
       const exit = await runSandboxedJsonl({
-        profile: this.sandboxPath,
+        profile: sandboxPath,
         executable: this.executable,
         arguments: codexArguments,
         cwd: this.workspace,
-        env: codexProcessEnvironment(this.home),
+        env: codexProcessEnvironment(this.home, bridge ? { bridgeToken: bridge.token } : undefined),
         prompt,
         signal: request.signal,
         spawnProcess: this.spawnProcess,
@@ -176,7 +249,11 @@ export class CodexBackend extends SandboxedCliBackend<StoredConversation> {
           } else if (event.type === "item.started") {
             const item = event.item as Record<string, unknown> | undefined;
             if (item?.type === "command_execution") observer?.onToolUse("local");
-            else if (item?.type === "web_search" || item?.type === "mcp_tool_call")
+            else if (
+              item?.type === "web_search" ||
+              (item?.type === "mcp_tool_call" &&
+                !(bridge && item.server === CAPABILITY_BRIDGE_SERVER_NAME))
+            )
               observer?.onToolUse("research");
           } else if (event.type === "item.updated") {
             const item = event.item as Record<string, unknown> | undefined;
@@ -265,6 +342,11 @@ export class CodexBackend extends SandboxedCliBackend<StoredConversation> {
       this.saveMappings();
       return finalResponse;
     } finally {
+      if (bridge) {
+        this.activeBridges.delete(bridge);
+        bridge.close();
+      }
+      this.cleanupTurnFiles(turnFiles);
       this.active.delete(request.conversationId);
     }
   }

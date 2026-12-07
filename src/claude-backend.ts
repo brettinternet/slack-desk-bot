@@ -8,6 +8,12 @@ import {
   type CliBackendOptions,
   type SandboxedCliBackendSpec,
 } from "./cli-backend.ts";
+import {
+  hasTurnCapabilities,
+  isClaudeBridgedToolName,
+  startTurnCapabilityBridge,
+  type TurnCapabilityBridge,
+} from "./capability-bridge.ts";
 import { runSandboxedJsonl } from "./cli-process.ts";
 import { seatbeltProfile, writeVerifiedPolicyFile } from "./seatbelt.ts";
 import { claudeSensitiveReadPermissions } from "./sensitive-paths.ts";
@@ -49,16 +55,25 @@ export function claudeSandboxProfile(
   executable: string,
   mode: AgentMode = "read-only",
   settingsPath?: string,
+  bridgeOptions?: {
+    extraReadFiles?: readonly string[];
+    allowedLoopbackPort?: number;
+  },
 ): string {
   const runtimePaths = claudeRuntimePaths();
+  const extraReadFiles = [
+    ...(settingsPath ? [settingsPath] : []),
+    ...(bridgeOptions?.extraReadFiles ?? []),
+  ];
   return seatbeltProfile({
     workspace,
     home: claudeHome,
     executable,
     allowWorkspaceWrite: mode === "read-write",
     extraWritePaths: runtimePaths,
-    extraReadFiles: settingsPath ? [settingsPath] : undefined,
+    extraReadFiles: extraReadFiles.length > 0 ? extraReadFiles : undefined,
     extraUnixSocketPaths: runtimePaths,
+    allowedLoopbackPort: bridgeOptions?.allowedLoopbackPort,
   });
 }
 
@@ -94,6 +109,10 @@ export function claudeSupportsSystemPrompt(help: string): boolean {
   return help.includes("--append-system-prompt");
 }
 
+export function claudeSupportsMcpBridge(help: string): boolean {
+  return help.includes("--mcp-config") && help.includes("--strict-mcp-config");
+}
+
 function extractClaudeTokens(usage: unknown): number | undefined {
   if (!usage || typeof usage !== "object") return undefined;
   const record = usage as Record<string, unknown>;
@@ -118,8 +137,8 @@ function claudeToolKind(name: unknown): ToolUseKind {
     : "local";
 }
 
-function claudeSettings(mode: AgentMode): string {
-  const tools = claudeTools(mode);
+function claudeSettings(mode: AgentMode, extraAllowedTools: readonly string[] = []): string {
+  const tools = [...claudeTools(mode), ...extraAllowedTools];
   return `${JSON.stringify(
     {
       permissions: {
@@ -175,27 +194,13 @@ export class ClaudeBackend extends SandboxedCliBackend<StoredConversation> {
       this.systemPromptSupported ? undefined : this.options.instructions,
     );
     const generatedSessionId = existing?.sessionId ?? randomUUID();
-    const claudeArguments = [
-      "-p",
-      "--output-format",
-      "stream-json",
-      "--verbose",
-      "--include-partial-messages",
-      "--permission-mode",
-      "dontAsk",
-      "--restricted",
-      "--strict-mcp-config",
-      "--disable-slash-commands",
-      "--settings",
-      this.settingsPath,
-      "--tools",
-      claudeTools(this.mode).join(","),
-      ...(this.options.instructions && this.systemPromptSupported
-        ? ["--append-system-prompt", this.options.instructions]
-        : []),
-      ...(existing ? ["--resume", existing.sessionId] : ["--session-id", generatedSessionId]),
-    ];
     this.prepareRunEnvironment();
+
+    let bridge: TurnCapabilityBridge | undefined;
+    const turnFiles: string[] = [];
+    let settingsPath = this.settingsPath;
+    let sandboxPath = this.sandboxPath;
+    let mcpConfigPath: string | undefined;
 
     let sessionId: string | undefined = existing?.sessionId;
     let finalResponse = "";
@@ -205,8 +210,62 @@ export class ClaudeBackend extends SandboxedCliBackend<StoredConversation> {
     let reportedCostUsd = 0;
     const reportedMessageTokens = new Map<string, number>();
     try {
+      if (hasTurnCapabilities(request, this.options.capabilities)) {
+        bridge = await startTurnCapabilityBridge(
+          this.workspace,
+          request,
+          this.options.capabilities,
+          observer,
+        );
+      }
+      if (bridge) {
+        this.activeBridges.add(bridge);
+        const turnId = randomUUID();
+        settingsPath = join(this.turnsDir, `${turnId}.settings.json`);
+        mcpConfigPath = join(this.turnsDir, `${turnId}.mcp.json`);
+        sandboxPath = join(this.turnsDir, `${turnId}.sandbox.sb`);
+        turnFiles.push(settingsPath, mcpConfigPath, sandboxPath);
+        writeVerifiedPolicyFile(settingsPath, claudeSettings(this.mode, bridge.claudeAllowedTools));
+        writeVerifiedPolicyFile(mcpConfigPath, bridge.mcpConfigJson());
+        writeVerifiedPolicyFile(
+          sandboxPath,
+          claudeSandboxProfile(
+            this.workspace,
+            this.home,
+            this.executable,
+            this.mode,
+            settingsPath,
+            {
+              extraReadFiles: [mcpConfigPath],
+              allowedLoopbackPort: bridge.port,
+            },
+          ),
+        );
+      }
+      const claudeArguments = [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--permission-mode",
+        "dontAsk",
+        "--restricted",
+        "--strict-mcp-config",
+        ...(mcpConfigPath ? ["--mcp-config", mcpConfigPath] : []),
+        "--disable-slash-commands",
+        "--settings",
+        settingsPath,
+        "--tools",
+        claudeTools(this.mode).join(","),
+        ...(this.options.instructions && this.systemPromptSupported
+          ? ["--append-system-prompt", this.options.instructions]
+          : []),
+        ...(existing ? ["--resume", existing.sessionId] : ["--session-id", generatedSessionId]),
+      ];
+
       const exit = await runSandboxedJsonl({
-        profile: this.sandboxPath,
+        profile: sandboxPath,
         executable: this.executable,
         arguments: claudeArguments,
         cwd: this.workspace,
@@ -239,7 +298,9 @@ export class ClaudeBackend extends SandboxedCliBackend<StoredConversation> {
             for (const block of content) {
               if (!block || typeof block !== "object") continue;
               const { type, name, text } = block as Record<string, unknown>;
-              if (type === "tool_use") observer?.onToolUse(claudeToolKind(name));
+              if (type === "tool_use" && !(bridge && isClaudeBridgedToolName(name))) {
+                observer?.onToolUse(claudeToolKind(name));
+              }
               if (type === "text" && typeof text === "string") {
                 messageTextChars += text.length;
                 finalResponse = text.trim();
@@ -300,6 +361,11 @@ export class ClaudeBackend extends SandboxedCliBackend<StoredConversation> {
       this.saveMappings();
       return finalResponse;
     } finally {
+      if (bridge) {
+        this.activeBridges.delete(bridge);
+        bridge.close();
+      }
+      this.cleanupTurnFiles(turnFiles);
       this.active.delete(request.conversationId);
     }
   }

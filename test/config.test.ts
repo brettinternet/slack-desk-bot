@@ -23,9 +23,12 @@ describe("loadConfig", () => {
     expect(() => loadConfig({ ...env, SLACK_GITHUB_REPOS: "work-org/repo,../private" })).toThrow(
       "explicit org/repo",
     );
-    expect(() => loadConfig({ ...env, SLACK_AGENT_BACKEND: "claude" })).toThrow(
-      "GitHub integration currently requires SLACK_AGENT_BACKEND=pi",
-    );
+    expect(loadConfig({ ...env, SLACK_AGENT_BACKEND: "claude" }).github).toEqual({
+      repos: ["work-org/repo", "work-org/other"],
+    });
+    expect(loadConfig({ ...env, SLACK_AGENT_BACKEND: "codex" }).github).toEqual({
+      repos: ["work-org/repo", "work-org/other"],
+    });
     expect(() => loadConfig({ ...env, GH_CONFIG_DIR: workspace })).toThrow(
       "GH_CONFIG_DIR must be outside SLACK_AGENT_CWD",
     );
@@ -321,13 +324,20 @@ describe("loadConfig", () => {
     expect(() => loadConfig({ ...valid, SLACK_AGENT_COMMAND_MODE: "shell" })).toThrow(
       "SLACK_AGENT_COMMAND_MODE",
     );
-    expect(() =>
+    expect(
       loadConfig({
         ...valid,
         SLACK_AGENT_BACKEND: "claude",
         SLACK_AGENT_COMMAND_MODE: "brokered",
-      }),
-    ).toThrow("currently requires SLACK_AGENT_BACKEND=pi");
+      }).agentCommandMode,
+    ).toBe("brokered");
+    expect(
+      loadConfig({
+        ...valid,
+        SLACK_AGENT_BACKEND: "codex",
+        SLACK_AGENT_COMMAND_MODE: "brokered",
+      }).agentCommandMode,
+    ).toBe("brokered");
     expect(() => loadConfig({ ...valid, SLACK_AGENT_MCP_CONFIG_FILE: "mcp.json" })).toThrow(
       "SLACK_AGENT_MCP_CONFIG_FILE must be an absolute path",
     );

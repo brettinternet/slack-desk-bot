@@ -177,9 +177,6 @@ export function loadConfig(environment: NodeJS.ProcessEnv = process.env): Config
   if (agentCommandMode !== "off" && agentCommandMode !== "brokered") {
     throw new Error("SLACK_AGENT_COMMAND_MODE must be off or brokered");
   }
-  if (agentCommandMode === "brokered" && agentBackend !== "pi") {
-    throw new Error("SLACK_AGENT_COMMAND_MODE=brokered currently requires SLACK_AGENT_BACKEND=pi");
-  }
   if (agentBackend === "codex" && agentMode !== "read-only") {
     throw new Error("The Codex backend currently supports only SLACK_AGENT_MODE=read-only");
   }
@@ -238,11 +235,6 @@ export function loadConfig(environment: NodeJS.ProcessEnv = process.env): Config
   }
 
   const mcp = loadMcpConfig(workspace, optional(environment, "SLACK_AGENT_MCP_CONFIG_FILE"));
-  if (mcp && agentBackend !== "pi") {
-    throw new Error("MCP context tools currently require SLACK_AGENT_BACKEND=pi");
-  }
-  if (github && agentBackend !== "pi")
-    throw new Error("GitHub integration currently requires SLACK_AGENT_BACKEND=pi");
 
   const timeoutMs = positiveInteger(environment, "SLACK_AGENT_TIMEOUT_MS", DEFAULTS.timeoutMs);
   const configuredMaxConcurrentConversations = positiveInteger(

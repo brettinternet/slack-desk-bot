@@ -602,4 +602,58 @@ describe("runDoctor", () => {
       ]),
     );
   });
+
+  test("checks GitHub readiness and CLI MCP bridge flags for Claude and Codex", async () => {
+    for (const backend of ["claude", "codex"] as const) {
+      const checks = dependencies();
+      const githubReady = mock(async () => "gh authenticated");
+      const home = join(tmpdir(), `slack-desk-doctor-bridge-${backend}`);
+      const result = await runDoctor(
+        {
+          ...valid,
+          SLACK_AGENT_BACKEND: backend,
+          SLACK_AGENT_COMMAND_MODE: "brokered",
+          SLACK_GITHUB_REPOS: "work-org/repo",
+          SLACK_CLAUDE_HOME: home,
+          SLACK_CODEX_HOME: home,
+        },
+        { ...checks, githubReady },
+      );
+      expect(result.ok).toBe(true);
+      expect(githubReady).toHaveBeenCalledTimes(1);
+      expect(result.diagnostics).toContainEqual(
+        expect.objectContaining({
+          status: "pass",
+          check: `${backend === "claude" ? "Claude" : "Codex"} readiness`,
+          message: expect.stringContaining("gh authenticated"),
+        }),
+      );
+
+      const oldCliConfig = loadConfig({
+        ...valid,
+        SLACK_AGENT_BACKEND: backend,
+        SLACK_AGENT_COMMAND_MODE: "brokered",
+        SLACK_CLAUDE_HOME: home,
+        SLACK_CODEX_HOME: home,
+        SLACK_CLAUDE_EXECUTABLE: "/usr/bin/true",
+        SLACK_CODEX_EXECUTABLE: "/usr/bin/true",
+      });
+      const executeFile = mock(async () => ({ stdout: "", stderr: "" }));
+      if (backend === "claude") {
+        await expect(
+          checkClaudeReadiness(oldCliConfig, {
+            executeFile: executeFile as never,
+            platform: "darwin",
+          }),
+        ).rejects.toThrow("--mcp-config");
+      } else {
+        await expect(
+          checkCodexReadiness(oldCliConfig, {
+            executeFile: executeFile as never,
+            platform: "darwin",
+          }),
+        ).rejects.toThrow("--config/-c");
+      }
+    }
+  });
 });

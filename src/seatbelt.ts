@@ -27,6 +27,8 @@ export interface SeatbeltOptions {
   extraReadFiles?: readonly string[];
   /** Additional Unix socket directories the CLI may connect to or bind inside. */
   extraUnixSocketPaths?: readonly string[];
+  /** Optional ephemeral localhost TCP port (e.g. turn-scoped MCP capability bridge). */
+  allowedLoopbackPort?: number;
   /** Override for the host user's home directory (defaults to `os.homedir()`). */
   userHome?: string;
 }
@@ -267,6 +269,15 @@ export function seatbeltProfile(options: SeatbeltOptions): string {
   const extraWritePaths = (options.extraWritePaths ?? []).map(canonicalExistingOrParent);
   const extraReadFiles = (options.extraReadFiles ?? []).map(canonicalExistingOrParent);
   const extraUnixSocketPaths = (options.extraUnixSocketPaths ?? []).map(canonicalExistingOrParent);
+  const allowedLoopbackPort = options.allowedLoopbackPort;
+  if (
+    allowedLoopbackPort !== undefined &&
+    (!Number.isSafeInteger(allowedLoopbackPort) ||
+      allowedLoopbackPort < 1 ||
+      allowedLoopbackPort > 65_535)
+  ) {
+    throw new Error(`Invalid Seatbelt loopback port: ${String(allowedLoopbackPort)}`);
+  }
   const writable = [home, ...extraWritePaths];
   if (options.allowWorkspaceWrite) writable.push(workspace);
 
@@ -304,6 +315,9 @@ export function seatbeltProfile(options: SeatbeltOptions): string {
     "(allow network-outbound (remote tcp))",
     "(allow network-outbound (remote udp))",
     '(deny network-outbound (remote tcp "localhost:*"))',
+    ...(allowedLoopbackPort !== undefined
+      ? [`(allow network-outbound (remote tcp "localhost:${allowedLoopbackPort}"))`]
+      : []),
     '(deny network-outbound (remote udp "localhost:*"))',
     '(allow network-outbound (literal "/private/var/run/mDNSResponder"))',
     ...[...new Set(extraUnixSocketPaths)].flatMap((path) => [

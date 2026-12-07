@@ -1,8 +1,9 @@
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, realpathSync } from "node:fs";
+import { chmodSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import type { CapabilityBridgeOptions, TurnCapabilityBridge } from "./capability-bridge.ts";
 import { terminateProcessTree, type SandboxedJsonlExit } from "./cli-process.ts";
 import { ConversationStore } from "./conversation-store.ts";
 import { resolveBackendServiceDir } from "./seatbelt.ts";
@@ -23,6 +24,7 @@ export interface CliBackendOptions {
   home?: string;
   serviceDir?: string;
   instructions?: string;
+  capabilities?: CapabilityBridgeOptions;
   now?: () => number;
   spawnProcess?: typeof spawn;
   platform?: NodeJS.Platform;
@@ -90,8 +92,10 @@ export abstract class SandboxedCliBackend<
   protected readonly serviceDir: string;
   protected readonly mode: AgentMode;
   protected readonly sandboxPath: string;
+  protected readonly turnsDir: string;
   protected readonly mappings = new Map<string, TStored>();
   protected readonly active = new Map<string, { process: ChildProcessWithoutNullStreams }>();
+  protected readonly activeBridges = new Set<TurnCapabilityBridge>();
   protected readonly now: () => number;
   protected readonly spawnProcess: typeof spawn;
   protected readonly systemPromptSupported: boolean;
@@ -118,6 +122,7 @@ export abstract class SandboxedCliBackend<
       { component: spec.component },
     );
     this.sandboxPath = join(this.serviceDir, SANDBOX_PROFILE);
+    this.turnsDir = join(this.serviceDir, "turns");
     this.now = options.now ?? Date.now;
     this.spawnProcess = options.spawnProcess ?? spawn;
     mkdirSync(this.home, { recursive: true, mode: 0o700 });
@@ -186,6 +191,10 @@ export abstract class SandboxedCliBackend<
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    for (const bridge of this.activeBridges) {
+      bridge.close();
+    }
+    this.activeBridges.clear();
     for (const { process } of this.active.values()) {
       terminateProcessTree(process);
     }
@@ -205,6 +214,16 @@ export abstract class SandboxedCliBackend<
   protected prepareRunEnvironment(): void {
     mkdirSync(join(this.home, "tmp"), { recursive: true, mode: 0o700 });
     this.preparePolicyFiles();
+  }
+
+  protected cleanupTurnFiles(paths: readonly string[]): void {
+    for (const path of paths) {
+      try {
+        rmSync(path, { force: true });
+      } catch {
+        // Best-effort cleanup of ephemeral per-turn policy files.
+      }
+    }
   }
 
   protected assertCleanExit(

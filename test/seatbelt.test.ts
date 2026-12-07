@@ -484,6 +484,143 @@ describe("shared Seatbelt boundary", () => {
     },
   );
 
+  darwinOnly(
+    "allows a bridged CLI to reach only its own turn-scoped capability endpoint and blocks control.sock and other turns",
+    async () => {
+      const { root, workspace, home } = fixture();
+      const serviceDir = backendServiceDir(home);
+      const turnsDir = join(serviceDir, "turns");
+      mkdirSync(turnsDir, { recursive: true, mode: 0o700 });
+      const socketRoot = mkdtempSync(join("/tmp", "sdb-bridge-sock-"));
+      const realSocketRoot = realpathSync(socketRoot);
+      const controlSocket = join(realSocketRoot, "control.sock");
+
+      let turnAConnected = false;
+      let turnBConnected = false;
+      let otherLocalhostConnected = false;
+      let controlConnected = false;
+
+      const turnAServer = createServer((socket) => {
+        turnAConnected = true;
+        socket.end("ok-a\n");
+      });
+      const turnBServer = createServer((socket) => {
+        turnBConnected = true;
+        socket.end("ok-b\n");
+      });
+      const otherLocalhostServer = createServer((socket) => {
+        otherLocalhostConnected = true;
+        socket.end("ok-other\n");
+      });
+      const controlServer = createServer((socket) => {
+        controlConnected = true;
+        socket.end("ok-control\n");
+      });
+
+      await new Promise<void>((resolve) => turnAServer.listen(0, "127.0.0.1", resolve));
+      await new Promise<void>((resolve) => turnBServer.listen(0, "127.0.0.1", resolve));
+      await new Promise<void>((resolve) => otherLocalhostServer.listen(0, "127.0.0.1", resolve));
+      await new Promise<void>((resolve) => controlServer.listen(controlSocket, resolve));
+
+      const turnAPort = (turnAServer.address() as { port: number }).port;
+      const turnBPort = (turnBServer.address() as { port: number }).port;
+      const otherPort = (otherLocalhostServer.address() as { port: number }).port;
+
+      const turnAMcpPath = join(turnsDir, "turn-a.mcp.json");
+      const turnBMcpPath = join(turnsDir, "turn-b.mcp.json");
+      const turnASettingsPath = join(turnsDir, "turn-a.settings.json");
+      const turnASandboxPath = join(turnsDir, "turn-a.sandbox.sb");
+
+      writeFileSync(turnAMcpPath, '{"token":"turn-a-secret"}\n', { mode: 0o600 });
+      writeFileSync(turnBMcpPath, '{"token":"turn-b-secret"}\n', { mode: 0o600 });
+      writeFileSync(turnASettingsPath, '{"permissions":{"allow":["Read"]}}\n', { mode: 0o600 });
+
+      try {
+        const claudeTurnAProfile = claudeSandboxProfile(
+          workspace,
+          home,
+          "/usr/bin/true",
+          "read-only",
+          turnASettingsPath,
+          { extraReadFiles: [turnAMcpPath], allowedLoopbackPort: turnAPort },
+        );
+        writeFileSync(turnASandboxPath, claudeTurnAProfile, { mode: 0o600 });
+
+        const { stdout: claudeOut } = await execFileAsync(
+          "/usr/bin/sandbox-exec",
+          [
+            "-f",
+            turnASandboxPath,
+            "/bin/sh",
+            "-c",
+            [
+              `cat ${turnAMcpPath} >/dev/null 2>&1 && echo mcp-a-readable || echo mcp-a-blocked`,
+              `cat ${turnBMcpPath} >/dev/null 2>&1 && echo mcp-b-readable || echo mcp-b-blocked`,
+              `/usr/bin/nc -w 1 127.0.0.1 ${turnAPort} </dev/null >/dev/null 2>&1 && echo turn-a-connected || echo turn-a-blocked`,
+              `/usr/bin/nc -w 1 127.0.0.1 ${turnBPort} </dev/null >/dev/null 2>&1 && echo turn-b-connected || echo turn-b-blocked`,
+              `/usr/bin/nc -w 1 127.0.0.1 ${otherPort} </dev/null >/dev/null 2>&1 && echo other-connected || echo other-blocked`,
+              `/usr/bin/nc -U -w 1 ${controlSocket} </dev/null >/dev/null 2>&1 && echo control-connected || echo control-blocked`,
+            ].join("; "),
+          ],
+          { cwd: workspace, encoding: "utf8" },
+        );
+
+        expect(claudeOut).toContain("mcp-a-readable");
+        expect(claudeOut).toContain("mcp-b-blocked");
+        expect(claudeOut).toContain("turn-a-connected");
+        expect(claudeOut).toContain("turn-b-blocked");
+        expect(claudeOut).toContain("other-blocked");
+        expect(claudeOut).toContain("control-blocked");
+        expect(turnAConnected).toBe(true);
+        expect(turnBConnected).toBe(false);
+        expect(otherLocalhostConnected).toBe(false);
+        expect(controlConnected).toBe(false);
+
+        turnAConnected = false;
+        const codexTurnASandboxPath = join(turnsDir, "codex-turn-a.sandbox.sb");
+        writeFileSync(
+          codexTurnASandboxPath,
+          codexSandboxProfile(workspace, home, "/usr/bin/true", {
+            allowedLoopbackPort: turnAPort,
+          }),
+          { mode: 0o600 },
+        );
+        const { stdout: codexOut } = await execFileAsync(
+          "/usr/bin/sandbox-exec",
+          [
+            "-f",
+            codexTurnASandboxPath,
+            "/bin/sh",
+            "-c",
+            [
+              `/usr/bin/nc -w 1 127.0.0.1 ${turnAPort} </dev/null >/dev/null 2>&1 && echo codex-a-connected || echo codex-a-blocked`,
+              `/usr/bin/nc -w 1 127.0.0.1 ${turnBPort} </dev/null >/dev/null 2>&1 && echo codex-b-connected || echo codex-b-blocked`,
+              `/usr/bin/nc -U -w 1 ${controlSocket} </dev/null >/dev/null 2>&1 && echo codex-control-connected || echo codex-control-blocked`,
+            ].join("; "),
+          ],
+          { cwd: workspace, encoding: "utf8" },
+        );
+        expect(codexOut).toContain("codex-a-connected");
+        expect(codexOut).toContain("codex-b-blocked");
+        expect(codexOut).toContain("codex-control-blocked");
+        expect(turnAConnected).toBe(true);
+        expect(turnBConnected).toBe(false);
+        expect(controlConnected).toBe(false);
+
+        expect(() =>
+          seatbeltProfile({ workspace, home, executable: "/usr/bin/true", allowedLoopbackPort: 0 }),
+        ).toThrow("Invalid Seatbelt loopback port");
+      } finally {
+        await new Promise<void>((resolve) => turnAServer.close(() => resolve()));
+        await new Promise<void>((resolve) => turnBServer.close(() => resolve()));
+        await new Promise<void>((resolve) => otherLocalhostServer.close(() => resolve()));
+        await new Promise<void>((resolve) => controlServer.close(() => resolve()));
+        rmSync(socketRoot, { recursive: true, force: true });
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
   for (const command of ["codex", "claude"] as const) {
     const executable = which(command);
     test.skipIf(process.platform !== "darwin" || !executable || !existsSync(executable))(
