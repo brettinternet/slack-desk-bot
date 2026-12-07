@@ -5,7 +5,10 @@ import type { Automation, AutomationInput } from "./automations.ts";
 export const AUTOMATION_TOOL = "slack_manage_automations";
 export interface AutomationActions {
   list(): Automation[];
-  create(input: AutomationInput): Promise<{ automation?: Automation; alreadyMet: boolean }>;
+  create(
+    input: AutomationInput,
+    signal?: AbortSignal,
+  ): Promise<{ automation?: Automation; alreadyMet: boolean }>;
   pause(id: string): Automation;
   resume(id: string): Automation;
   cancel(id: string): void;
@@ -77,14 +80,17 @@ export function slackAutomationTool(
           },
           { additionalProperties: false },
         ),
-        async execute(_id, params) {
+        async execute(_id, params, signal) {
           const api = actions();
           let result: unknown;
           if (params.action === "list") result = api.list();
           else if (params.action === "create") {
             if (!params.source || !params.condition)
               throw new Error("source and condition are required");
-            result = await api.create({ source: params.source, condition: params.condition });
+            result = await api.create(
+              { source: params.source, condition: params.condition },
+              signal,
+            );
           } else {
             if (!params.id) throw new Error("id is required");
             if (params.action === "cancel") {

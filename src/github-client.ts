@@ -57,7 +57,7 @@ export interface GitHubClient {
 
 /** JSON-only lookup used by status watches. */
 export interface GitHubLookup {
-  get(endpoint: string): Promise<unknown>;
+  get(endpoint: string, signal?: AbortSignal): Promise<unknown>;
 }
 
 export type GhExecutor = (
@@ -219,8 +219,8 @@ export function githubCliClient(execute: GhExecutor = executeGh): GitHubClient {
 
 export function githubJsonLookup(client: GitHubClient): GitHubLookup {
   return {
-    async get(endpoint) {
-      const { body } = await client.get(endpoint);
+    async get(endpoint, signal) {
+      const { body } = await client.get(endpoint, signal ? { signal } : undefined);
       try {
         return JSON.parse(body);
       } catch {

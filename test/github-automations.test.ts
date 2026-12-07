@@ -8,6 +8,7 @@ import {
   type GhExecutor,
   ghEnvironment,
   githubCliClient,
+  githubJsonLookup,
   type GitHubLookup,
   parseIncludedResponse,
 } from "../src/github-client.ts";
@@ -442,5 +443,45 @@ describe("GitHub watches", () => {
     await tick();
     await withoutGithub.stop();
     expect(sent).toBe(0);
+  });
+
+  test("AutomationService.stop() aborts an in-flight GitHub poll via githubJsonLookup", async () => {
+    let now = Date.parse("2026-01-01T08:00:00Z");
+    let pending = false;
+    let pollStarted!: () => void;
+    const startedPromise = new Promise<void>((resolve) => {
+      pollStarted = resolve;
+    });
+    const f = fixture();
+    const client = githubCliClient(async (_file, args, options) => {
+      const endpoint = args[args.length - 1]!;
+      if (pending && endpoint.endsWith("/pulls/42")) {
+        pollStarted();
+        return new Promise((_resolve, reject) => {
+          options.signal?.addEventListener(
+            "abort",
+            () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
+            { once: true },
+          );
+        });
+      }
+      const body = JSON.stringify(await f.lookup.get(endpoint));
+      return { stdout: `HTTP/2.0 200 OK\r\n\r\n${body}` };
+    });
+    const service = new AutomationService(
+      file(),
+      githubSources(githubJsonLookup(client), ["work-org/project"]),
+      async () => {},
+      () => now,
+    );
+    await service.create(prInput, "U0ALICE");
+    pending = true;
+    now += 15 * 60_000;
+    service.start();
+    await startedPromise;
+    const stopStarted = Date.now();
+    await service.stop();
+    expect(Date.now() - stopStarted).toBeLessThan(1_000);
+    expect(service.list("U0ALICE")[0]?.failures).toBe(0);
   });
 });

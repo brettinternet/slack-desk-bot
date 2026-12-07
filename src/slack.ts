@@ -1750,9 +1750,9 @@ export class SlackAgent {
         ? {
             automations: {
               list: () => automations.list(requesterId, operator),
-              create: (input) => {
+              create: (input, signal) => {
                 countAutomationChange();
-                return automations.create(input, requesterId);
+                return automations.create(input, requesterId, signal);
               },
               pause: (automationId) => {
                 countAutomationChange();

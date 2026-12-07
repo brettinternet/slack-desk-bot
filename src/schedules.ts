@@ -5,6 +5,9 @@ import { JsonStateStore } from "./json-file.ts";
 import { LOCAL_OPERATOR_ID } from "./local-protocol.ts";
 import { type LogWriter, writeStructuredLog } from "./log.ts";
 
+export const TERMINAL_SCHEDULE_RETENTION_MS = 7 * 86_400_000;
+export const MAX_RETAINED_TERMINAL_SCHEDULES = 200;
+
 export type Recurrence = { time: string; timezone: string; weekdays?: number[] };
 export interface Schedule {
   id: string;
@@ -15,6 +18,7 @@ export interface Schedule {
   nextAt: string;
   recurrence?: Recurrence;
   status: "active" | "completed" | "failed";
+  finishedAt?: string;
   lastError?: string;
 }
 export interface ScheduleInput {
@@ -46,49 +50,93 @@ function validateRecurrence(value: Recurrence): void {
   }
 }
 
+interface LocalDateTime {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+}
+
+function readLocalDateTime(formatter: Intl.DateTimeFormat, timestamp: number): LocalDateTime {
+  let year = 0;
+  let month = 0;
+  let day = 0;
+  let hour = 0;
+  let minute = 0;
+  let second = 0;
+  for (const part of formatter.formatToParts(timestamp)) {
+    if (part.type === "year") year = Number(part.value);
+    else if (part.type === "month") month = Number(part.value);
+    else if (part.type === "day") day = Number(part.value);
+    else if (part.type === "hour") hour = Number(part.value) % 24;
+    else if (part.type === "minute") minute = Number(part.value);
+    else if (part.type === "second") second = Number(part.value);
+  }
+  return { year, month, day, hour, minute, second };
+}
+
+function utcOffsetMs(formatter: Intl.DateTimeFormat, timestamp: number): number {
+  const wholeSecond = Math.floor(timestamp / 1000) * 1000;
+  const parts = readLocalDateTime(formatter, wholeSecond);
+  return (
+    Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second) -
+    wholeSecond
+  );
+}
+
 /** The first local wall-clock minute strictly after `after`. Nonexistent DST times are skipped. */
 export function nextOccurrence(recurrence: Recurrence, after: number, skipDateAt?: number): string {
   validateRecurrence(recurrence);
+  const [targetHour, targetMinute] = recurrence.time.split(":").map(Number) as [number, number];
   const formatter = new Intl.DateTimeFormat("en-US", {
     timeZone: recurrence.timezone,
     hourCycle: "h23",
-    hour: "2-digit",
-    minute: "2-digit",
-    weekday: "short",
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
   });
-  const localDate = (parts: Record<string, string>) => `${parts.year}-${parts.month}-${parts.day}`;
-  const skipDate =
-    skipDateAt === undefined
-      ? undefined
-      : localDate(
-          Object.fromEntries(
-            formatter.formatToParts(skipDateAt).map(({ type, value }) => [type, value]),
-          ),
-        );
-  const weekdays: Record<string, number> = {
-    Sun: 0,
-    Mon: 1,
-    Tue: 2,
-    Wed: 3,
-    Thu: 4,
-    Fri: 5,
-    Sat: 6,
-  };
-  let minute = Math.floor(after / 60_000) * 60_000 + 60_000;
-  // Eight days includes at least one occurrence for every weekly weekday, even across DST.
-  for (const end = minute + 8 * 86_400_000; minute < end; minute += 60_000) {
-    const parts = Object.fromEntries(
-      formatter.formatToParts(minute).map(({ type, value }) => [type, value]),
-    );
-    if (
-      (!skipDate || localDate(parts) !== skipDate) &&
-      `${parts.hour}:${parts.minute}` === recurrence.time &&
-      (recurrence.weekdays === undefined || recurrence.weekdays.includes(weekdays[parts.weekday!]!))
-    ) {
-      return new Date(minute).toISOString();
+  const start = readLocalDateTime(formatter, after);
+  const anchorOffset =
+    Date.UTC(start.year, start.month - 1, start.day, start.hour, start.minute, start.second) -
+    Math.floor(after / 1000) * 1000;
+  const skip = skipDateAt === undefined ? undefined : readLocalDateTime(formatter, skipDateAt);
+
+  // Eight calendar days includes at least one occurrence for every weekly weekday, even across DST.
+  for (let dayOffset = 0; dayOffset < 8; dayOffset++) {
+    const date = new Date(Date.UTC(start.year, start.month - 1, start.day + dayOffset));
+    const year = date.getUTCFullYear();
+    const month = date.getUTCMonth() + 1;
+    const day = date.getUTCDate();
+    if (skip && year === skip.year && month === skip.month && day === skip.day) continue;
+    if (recurrence.weekdays !== undefined && !recurrence.weekdays.includes(date.getUTCDay()))
+      continue;
+
+    const wallUtc = Date.UTC(year, month - 1, day, targetHour, targetMinute, 0);
+    const guess = wallUtc - anchorOffset;
+    const offBefore = utcOffsetMs(formatter, guess - 3 * 3_600_000);
+    const offAfter = utcOffsetMs(formatter, guess + 3 * 3_600_000);
+    const first = wallUtc - offBefore;
+    const second = wallUtc - offAfter;
+    const candidates =
+      first === second ? [first] : first < second ? [first, second] : [second, first];
+
+    for (const candidate of candidates) {
+      if (candidate <= after) continue;
+      const resolved = readLocalDateTime(formatter, candidate);
+      if (
+        resolved.year === year &&
+        resolved.month === month &&
+        resolved.day === day &&
+        resolved.hour === targetHour &&
+        resolved.minute === targetMinute
+      ) {
+        return new Date(candidate).toISOString();
+      }
     }
   }
   throw new Error("No occurrence found in the next eight days");
@@ -126,7 +174,9 @@ function validSchedule(value: unknown): value is Schedule {
     item.text.length <= MAX_DIRECT_MESSAGE_CHARACTERS &&
     typeof item.nextAt === "string" &&
     Number.isFinite(Date.parse(item.nextAt)) &&
-    (item.status === "active" || item.status === "completed" || item.status === "failed")
+    (item.status === "active" || item.status === "completed" || item.status === "failed") &&
+    (item.finishedAt === undefined ||
+      (typeof item.finishedAt === "string" && Number.isFinite(Date.parse(item.finishedAt))))
   );
 }
 
@@ -166,6 +216,7 @@ export class ScheduleService {
     const stored = this.store.load();
     if (stored) {
       for (const item of stored.schedules) this.items.set(item.id, item);
+      for (const id of this.prunedItems().prunedIds) this.items.delete(id);
     }
   }
 
@@ -287,8 +338,37 @@ export class ScheduleService {
     };
   }
 
+  private prunedItems(): { kept: Schedule[]; prunedIds: string[] } {
+    const cutoff = this.now() - TERMINAL_SCHEDULE_RETENTION_MS;
+    const active: Schedule[] = [];
+    const recentTerminal: Array<{ item: Schedule; finishedAt: number }> = [];
+    const prunedIds: string[] = [];
+    for (const item of this.items.values()) {
+      if (item.status === "active") {
+        active.push(item);
+        continue;
+      }
+      const finishedAt = Date.parse(item.finishedAt ?? item.nextAt);
+      const timestamp = Number.isFinite(finishedAt) ? finishedAt : 0;
+      if (timestamp < cutoff) prunedIds.push(item.id);
+      else recentTerminal.push({ item, finishedAt: timestamp });
+    }
+    if (recentTerminal.length > MAX_RETAINED_TERMINAL_SCHEDULES) {
+      recentTerminal.sort((a, b) => b.finishedAt - a.finishedAt);
+      for (const entry of recentTerminal.splice(MAX_RETAINED_TERMINAL_SCHEDULES)) {
+        prunedIds.push(entry.item.id);
+      }
+    }
+    return {
+      kept: [...active, ...recentTerminal.map((entry) => entry.item)],
+      prunedIds,
+    };
+  }
+
   private save(): void {
-    this.store.save({ version: 1, schedules: [...this.items.values()] });
+    const { kept, prunedIds } = this.prunedItems();
+    this.store.save({ version: 1, schedules: kept });
+    for (const id of prunedIds) this.items.delete(id);
     this.retryNotBefore = 0;
   }
 
@@ -331,16 +411,21 @@ export class ScheduleService {
       if (item.creatorId !== LOCAL_OPERATOR_ID && !this.canRun(item.creatorId)) {
         const previousStatus = item.status;
         const previousNextAt = item.nextAt;
+        const previousFinishedAt = item.finishedAt;
         const previousError = item.lastError;
         if (item.recurrence)
           item.nextAt = nextOccurrence(item.recurrence, this.now(), Date.parse(item.nextAt));
-        else item.status = "failed";
+        else {
+          item.status = "failed";
+          item.finishedAt = new Date(this.now()).toISOString();
+        }
         item.lastError = "Schedule creator is not allowed";
         try {
           this.save();
         } catch (error) {
           item.status = previousStatus;
           item.nextAt = previousNextAt;
+          item.finishedAt = previousFinishedAt;
           item.lastError = previousError;
           throw error;
         }
@@ -350,13 +435,18 @@ export class ScheduleService {
       const claimedAt = Date.parse(item.nextAt);
       const previousStatus = item.status;
       const previousNextAt = item.nextAt;
+      const previousFinishedAt = item.finishedAt;
       if (item.recurrence) item.nextAt = nextOccurrence(item.recurrence, this.now(), claimedAt);
-      else item.status = "completed";
+      else {
+        item.status = "completed";
+        item.finishedAt = new Date(this.now()).toISOString();
+      }
       try {
         this.save();
       } catch (error) {
         item.status = previousStatus;
         item.nextAt = previousNextAt;
+        item.finishedAt = previousFinishedAt;
         throw error;
       }
       try {
@@ -367,7 +457,10 @@ export class ScheduleService {
         delete item.lastError;
       } catch (error) {
         item.lastError = error instanceof Error ? error.message : "Delivery failed";
-        if (!item.recurrence) item.status = "failed";
+        if (!item.recurrence) {
+          item.status = "failed";
+          item.finishedAt = new Date(this.now()).toISOString();
+        }
         this.log({
           event: "operator_error",
           component: "schedules",

@@ -22,12 +22,16 @@ export function githubSources(
     const match = TARGET.exec(id);
     return Boolean(match && approvedRepository(match[1]!, allowedRepos));
   }
-  async function read(id: string, kind: "pulls" | "issues"): Promise<Observation> {
+  async function read(
+    id: string,
+    kind: "pulls" | "issues",
+    signal?: AbortSignal,
+  ): Promise<Observation> {
     const { owner, repo, number } = parse(id);
     const fullName = `${owner}/${repo}`;
     if (kind === "issues")
-      assertOrganizationRepository(await lookup.get(`repos/${fullName}`), fullName);
-    const value = object(await lookup.get(`repos/${fullName}/${kind}/${number}`));
+      assertOrganizationRepository(await lookup.get(`repos/${fullName}`, signal), fullName);
+    const value = object(await lookup.get(`repos/${fullName}/${kind}/${number}`, signal));
     if (kind === "pulls") assertOrganizationRepository(object(value.base).repo, fullName);
     const url = `https://github.com/${fullName}/${kind === "pulls" ? "pull" : "issues"}/${number}`;
     if (
@@ -56,13 +60,13 @@ export function githubSources(
       fields: ["merged"],
       validId,
       validCondition: (field, equals) => field === "merged" && equals === "true",
-      read: (id) => read(id, "pulls"),
+      read: (id, signal) => read(id, "pulls", signal),
     },
     "github-issue": {
       fields: ["state"],
       validId,
       validCondition: (field, equals) => field === "state" && equals === "closed",
-      read: (id) => read(id, "issues"),
+      read: (id, signal) => read(id, "issues", signal),
     },
   };
 }

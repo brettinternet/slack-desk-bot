@@ -1,8 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, statSync } from "node:fs";
+import { mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { nextOccurrence, ScheduleService } from "../src/schedules.ts";
+import {
+  MAX_RETAINED_TERMINAL_SCHEDULES,
+  nextOccurrence,
+  ScheduleService,
+  TERMINAL_SCHEDULE_RETENTION_MS,
+} from "../src/schedules.ts";
 import type { StructuredLog } from "../src/log.ts";
 
 const path = () => join(mkdtempSync(join(tmpdir(), "slack-desk-schedules-")), "schedules.json");
@@ -90,6 +95,127 @@ describe("scheduled DMs", () => {
         Date.parse("2026-11-01T05:30:00Z"),
       ),
     ).toBe("2026-11-02T06:30:00.000Z");
+    // Half-hour DST (Australia/Lord_Howe: 02:00 -> 02:30 spring forward, 02:00 -> 01:30 fall back).
+    expect(
+      nextOccurrence(
+        { time: "02:15", timezone: "Australia/Lord_Howe" },
+        Date.parse("2026-10-03T15:00:00Z"),
+      ),
+    ).toBe("2026-10-04T15:15:00.000Z");
+    expect(
+      nextOccurrence(
+        { time: "01:45", timezone: "Australia/Lord_Howe" },
+        Date.parse("2026-04-04T14:30:00Z"),
+      ),
+    ).toBe("2026-04-04T14:45:00.000Z");
+    expect(
+      nextOccurrence(
+        { time: "01:45", timezone: "Australia/Lord_Howe" },
+        Date.parse("2026-04-04T14:45:00Z"),
+      ),
+    ).toBe("2026-04-04T15:15:00.000Z");
+    // Midnight and 45-minute offset zone (Pacific/Chatham UTC+12:45 / +13:45).
+    expect(
+      nextOccurrence(
+        { time: "00:00", timezone: "Pacific/Chatham" },
+        Date.parse("2026-06-01T11:15:00Z"),
+      ),
+    ).toBe("2026-06-02T11:15:00.000Z");
+  });
+
+  test("computes weekly nextOccurrence in O(days) without minute-by-minute iteration", () => {
+    const original = Intl.DateTimeFormat.prototype.formatToParts;
+    let calls = 0;
+    Intl.DateTimeFormat.prototype.formatToParts = function (...args) {
+      calls++;
+      return original.apply(this, args);
+    };
+    try {
+      const next = nextOccurrence(
+        { time: "09:00", timezone: "America/New_York", weekdays: [1] },
+        Date.parse("2026-03-02T14:01:00Z"), // Monday 09:01 EST -> next Monday 2026-03-09 09:00 EDT
+      );
+      expect(next).toBe("2026-03-09T13:00:00.000Z");
+      expect(calls).toBeLessThanOrEqual(8);
+    } finally {
+      Intl.DateTimeFormat.prototype.formatToParts = original;
+    }
+  });
+
+  test("prunes expired and excess completed or failed schedules while keeping active ones", () => {
+    const filename = path();
+    const base = Date.parse("2026-06-01T12:00:00Z");
+    const oldTime = new Date(base - TERMINAL_SCHEDULE_RETENTION_MS - 60_000).toISOString();
+    const schedules = [
+      {
+        id: "active-1",
+        creatorId: "U0ALICE",
+        authorId: "U0ALICE",
+        userId: "U0BOB",
+        text: "still active",
+        nextAt: new Date(base + 3_600_000).toISOString(),
+        status: "active",
+      },
+      {
+        id: "old-completed",
+        creatorId: "U0ALICE",
+        authorId: "U0ALICE",
+        userId: "U0BOB",
+        text: "old done",
+        nextAt: oldTime,
+        status: "completed",
+      },
+      {
+        id: "old-failed",
+        creatorId: "U0ALICE",
+        authorId: "U0ALICE",
+        userId: "U0BOB",
+        text: "old failed",
+        nextAt: oldTime,
+        finishedAt: oldTime,
+        status: "failed",
+      },
+    ];
+    for (let i = 0; i < MAX_RETAINED_TERMINAL_SCHEDULES + 10; i++) {
+      const finishedAt = new Date(
+        base - (MAX_RETAINED_TERMINAL_SCHEDULES + 10 - i) * 1000,
+      ).toISOString();
+      schedules.push({
+        id: `recent-${i}`,
+        creatorId: "U0ALICE",
+        authorId: "U0ALICE",
+        userId: "U0BOB",
+        text: `done ${i}`,
+        nextAt: finishedAt,
+        finishedAt,
+        status: i % 2 === 0 ? "completed" : "failed",
+      });
+    }
+    writeFileSync(filename, JSON.stringify({ version: 1, schedules }), { mode: 0o600 });
+
+    const service = new ScheduleService(
+      filename,
+      async () => {},
+      () => base,
+    );
+    // Trigger a save so disk is pruned too.
+    service.create(
+      { userId: "U0BOB", text: "new active", at: new Date(base + 7_200_000).toISOString() },
+      "U0ALICE",
+    );
+    const persisted = JSON.parse(readFileSync(filename, "utf8")).schedules as Array<{
+      id: string;
+      status: string;
+    }>;
+    const ids = new Set(persisted.map((item) => item.id));
+    expect(ids.has("active-1")).toBe(true);
+    expect(ids.has("old-completed")).toBe(false);
+    expect(ids.has("old-failed")).toBe(false);
+    expect(ids.has("recent-0")).toBe(false);
+    expect(ids.has(`recent-${MAX_RETAINED_TERMINAL_SCHEDULES + 9}`)).toBe(true);
+    expect(persisted.filter((item) => item.status !== "active")).toHaveLength(
+      MAX_RETAINED_TERMINAL_SCHEDULES,
+    );
   });
 
   test("claims due slots before send, handles failures and restart without replay", async () => {

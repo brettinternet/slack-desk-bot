@@ -5,8 +5,8 @@ export function linearIssueSource(provider: McpContextProvider): AutomationSourc
   return {
     fields: ["status", "statusType"],
     validId: (id) => /^[A-Za-z0-9_-]+-\d+$/.test(id),
-    async read(id: string): Promise<Observation> {
-      const issue: unknown = await provider.callJson("linear", "get_issue", { id });
+    async read(id: string, signal?: AbortSignal): Promise<Observation> {
+      const issue: unknown = await provider.callJson("linear", "get_issue", { id }, signal);
       if (!issue || typeof issue !== "object") throw new Error("Invalid Linear issue response");
       const value = issue as Record<string, unknown>;
       if (

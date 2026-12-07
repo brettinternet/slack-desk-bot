@@ -1,8 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, statSync } from "node:fs";
+import { mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AutomationService, type AutomationSource } from "../src/automations.ts";
+import {
+  type Automation,
+  AutomationService,
+  type AutomationSource,
+  COMPLETED_AUTOMATION_RETENTION_MS,
+  MAX_RETAINED_COMPLETED_AUTOMATIONS,
+} from "../src/automations.ts";
+import { slackAutomationTool } from "../src/automation-tool.ts";
 import { linearIssueSource } from "../src/linear-automation-source.ts";
 import type { McpContextProvider } from "../src/mcp-context.ts";
 
@@ -27,11 +34,12 @@ describe("automations", () => {
         };
       },
     } as unknown as McpContextProvider;
-    expect(await linearIssueSource(provider).read("ENG-123")).toEqual({
+    const controller = new AbortController();
+    expect(await linearIssueSource(provider).read("ENG-123", controller.signal)).toEqual({
       fields: { status: "Done / Released", statusType: "completed" },
       url: "https://linear.app/issue/ENG-123",
     });
-    expect(calls).toEqual([["linear", "get_issue", { id: "ENG-123" }]]);
+    expect(calls).toEqual([["linear", "get_issue", { id: "ENG-123" }, controller.signal]]);
   });
 
   test("baselines, persists, enforces ownership and sends only one transition DM", async () => {
@@ -225,5 +233,252 @@ describe("automations", () => {
     await tick();
     await service.stop();
     expect(service.list("U0ALICE")[0]?.status).toBe("completed");
+  });
+
+  test("trims condition.equals before persisting and comparing", async () => {
+    const filename = file();
+    let status = "In Progress";
+    const source: AutomationSource = {
+      fields: ["status"],
+      validId: () => true,
+      read: async () => ({ fields: { status }, url: "https://linear.app/issue/ENG-123" }),
+    };
+    const service = new AutomationService(filename, { "linear-issue": source }, async () => {});
+    const created = await service.create(
+      { source: input.source, condition: { field: "status", equals: "  Done  " } },
+      "U0ALICE",
+    );
+    expect(created.alreadyMet).toBe(false);
+    expect(created.automation?.condition.equals).toBe("Done");
+    expect(JSON.parse(readFileSync(filename, "utf8")).automations[0].condition.equals).toBe("Done");
+
+    status = "Done";
+    expect(
+      await service.create(
+        { source: input.source, condition: { field: "status", equals: "  Done  " } },
+        "U0ALICE",
+      ),
+    ).toEqual({ alreadyMet: true });
+  });
+
+  test("prunes expired and excess completed automations while keeping active and paused ones", async () => {
+    const filename = file();
+    const base = Date.parse("2026-06-01T12:00:00Z");
+    const oldTime = new Date(base - COMPLETED_AUTOMATION_RETENTION_MS - 60_000).toISOString();
+    const automations: Automation[] = [
+      {
+        id: "active-1",
+        creatorId: "U0ALICE",
+        source: input.source,
+        condition: input.condition,
+        recipientId: "U0ALICE",
+        lastValue: "started",
+        nextAt: new Date(base + 15 * 60_000).toISOString(),
+        expiresAt: new Date(base + 30 * 86_400_000).toISOString(),
+        status: "active",
+        failures: 0,
+        errorNotified: false,
+      },
+      {
+        id: "paused-1",
+        creatorId: "U0ALICE",
+        source: input.source,
+        condition: input.condition,
+        recipientId: "U0ALICE",
+        lastValue: "started",
+        nextAt: new Date(base + 15 * 60_000).toISOString(),
+        expiresAt: new Date(base + 30 * 86_400_000).toISOString(),
+        status: "paused",
+        failures: 0,
+        errorNotified: false,
+      },
+      {
+        id: "old-completed",
+        creatorId: "U0ALICE",
+        source: input.source,
+        condition: input.condition,
+        recipientId: "U0ALICE",
+        lastValue: "completed",
+        nextAt: oldTime,
+        expiresAt: new Date(base + 86_400_000).toISOString(),
+        status: "completed",
+        failures: 0,
+        errorNotified: false,
+      },
+    ];
+    for (let i = 0; i < MAX_RETAINED_COMPLETED_AUTOMATIONS + 10; i++) {
+      const completedAt = new Date(
+        base - (MAX_RETAINED_COMPLETED_AUTOMATIONS + 10 - i) * 1000,
+      ).toISOString();
+      automations.push({
+        id: `completed-${i}`,
+        creatorId: "U0ALICE",
+        source: input.source,
+        condition: input.condition,
+        recipientId: "U0ALICE",
+        lastValue: "completed",
+        nextAt: completedAt,
+        expiresAt: new Date(base + 86_400_000).toISOString(),
+        status: "completed",
+        completedAt,
+        failures: 0,
+        errorNotified: false,
+      });
+    }
+    writeFileSync(filename, JSON.stringify({ version: 1, automations }), { mode: 0o600 });
+
+    const source: AutomationSource = {
+      fields: ["statusType"],
+      validId: () => true,
+      read: async () => ({ fields: { statusType: "started" }, url: "" }),
+    };
+    const service = new AutomationService(
+      filename,
+      { "linear-issue": source },
+      async () => {},
+      () => base,
+    );
+    await service.create(input, "U0ALICE");
+    const persisted = JSON.parse(readFileSync(filename, "utf8")).automations as Array<{
+      id: string;
+      status: string;
+    }>;
+    const ids = new Set(persisted.map((item) => item.id));
+    expect(ids.has("active-1")).toBe(true);
+    expect(ids.has("paused-1")).toBe(true);
+    expect(ids.has("old-completed")).toBe(false);
+    expect(ids.has("completed-0")).toBe(false);
+    expect(ids.has(`completed-${MAX_RETAINED_COMPLETED_AUTOMATIONS + 9}`)).toBe(true);
+    expect(persisted.filter((item) => item.status === "completed")).toHaveLength(
+      MAX_RETAINED_COMPLETED_AUTOMATIONS,
+    );
+  });
+
+  test("stop() aborts in-flight polls promptly without counting them as failures, and tool forwards signal", async () => {
+    let now = Date.parse("2026-01-01T08:00:00Z");
+    let pending = false;
+    let pollStarted!: () => void;
+    const startedPromise = new Promise<void>((resolve) => {
+      pollStarted = resolve;
+    });
+    let observedSignal: AbortSignal | undefined;
+    const source: AutomationSource = {
+      fields: ["statusType"],
+      validId: () => true,
+      read: async (_id, signal) => {
+        observedSignal = signal;
+        if (!pending) return { fields: { statusType: "started" }, url: "" };
+        pollStarted();
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+        });
+      },
+    };
+    const service = new AutomationService(
+      file(),
+      { "linear-issue": source },
+      async () => {},
+      () => now,
+    );
+    await service.create(input, "U0ALICE");
+    const initialNextAt = service.list("U0ALICE")[0]!.nextAt;
+    pending = true;
+    now += 15 * 60_000;
+    service.start();
+    await startedPromise;
+    const stopStarted = Date.now();
+    await service.stop();
+    expect(Date.now() - stopStarted).toBeLessThan(1_000);
+    expect(observedSignal?.aborted).toBe(true);
+    expect(service.list("U0ALICE")[0]).toMatchObject({
+      status: "active",
+      failures: 0,
+      nextAt: initialNextAt,
+    });
+
+    // Verify slackAutomationTool forwards its AbortSignal into actions.create.
+    let toolSignal: AbortSignal | undefined;
+    const extension = slackAutomationTool(() => ({
+      list: () => [],
+      create: async (_in, sig) => {
+        toolSignal = sig;
+        return { alreadyMet: true };
+      },
+      pause: () => {
+        throw new Error("unused");
+      },
+      resume: () => {
+        throw new Error("unused");
+      },
+      cancel: () => {},
+    }));
+    let execute!: (id: string, params: unknown, signal?: AbortSignal) => Promise<unknown>;
+    if (typeof extension === "function") throw new Error("Unexpected extension factory");
+    extension.factory({
+      registerTool: (tool: { execute: typeof execute }) => {
+        execute = tool.execute;
+      },
+    } as any);
+    const controller = new AbortController();
+    await execute("call-1", { action: "create", ...input }, controller.signal);
+    expect(toolSignal).toBe(controller.signal);
+  });
+
+  test("coalesces non-notifying tick saves to one write while claiming notifications before send", async () => {
+    let now = Date.parse("2026-01-01T08:00:00Z");
+    let status = "started";
+    const filename = file();
+    const source: AutomationSource = {
+      fields: ["statusType"],
+      validId: () => true,
+      read: async () => ({
+        fields: { statusType: status },
+        url: "https://linear.app/issue/ENG-123",
+      }),
+    };
+    const service = new AutomationService(
+      filename,
+      { "linear-issue": source },
+      async () => {},
+      () => now,
+    );
+    await service.create(input, "U0ALICE");
+    await service.create(input, "U0ALICE");
+    await service.create(input, "U0ALICE");
+
+    const store = (service as any).store;
+    const originalSave = store.save.bind(store);
+    let saves = 0;
+    store.save = (value: unknown) => {
+      saves++;
+      return originalSave(value);
+    };
+
+    now += 15 * 60_000;
+    service.start();
+    await tick();
+    await service.stop();
+    expect(saves).toBe(1);
+
+    // If claiming a notification fails to persist, send() must not be called and status stays active.
+    let sent = 0;
+    const failingService = new AutomationService(
+      filename,
+      { "linear-issue": source },
+      async () => {
+        sent++;
+      },
+      () => now,
+    );
+    status = "completed";
+    (failingService as any).store.save = () => {
+      throw new Error("disk full");
+    };
+    now += 15 * 60_000;
+    failingService.start();
+    await tick();
+    await failingService.stop();
+    expect(sent).toBe(0);
+    expect(failingService.list("U0ALICE").every((a) => a.status === "active")).toBe(true);
   });
 });
