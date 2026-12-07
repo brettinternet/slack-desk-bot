@@ -497,9 +497,22 @@ describe("SlackAgent transport", () => {
                 { ts: "1709999970.000100", user: "U_BOT", bot_id: "B1", text: "done" },
               ],
             }
-          : {
-              messages: [{ ts: "1709999960.000200", user: "U_ALLOWED", text: "please check this" }],
-            },
+          : options?.channel === "C2"
+            ? {
+                messages: [
+                  {
+                    ts: "1709999970.000100",
+                    user: "U_ALLOWED",
+                    text: "<@U_BOT> already answered",
+                  },
+                  { ts: "1709999975.000100", user: "U_BOT", bot_id: "B_BOT", text: "handled" },
+                ],
+              }
+            : {
+                messages: [
+                  { ts: "1709999960.000200", user: "U_ALLOWED", text: "please check this" },
+                ],
+              },
     );
     app.client.conversations.history.mockImplementation(
       async (options?: Record<string, unknown>) =>
@@ -540,6 +553,201 @@ describe("SlackAgent transport", () => {
         },
       });
     } finally {
+      await agent.stop();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  test("does not advance markReconciled when targets exceed maxHistoryRequests", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "slack-desk-catch-up-limit-"));
+    const statePath = join(directory, "state.json");
+    const now = 1_710_000_000_000;
+    const initialReconciledAt = now - 60_000;
+    writeFileSync(
+      statePath,
+      `${JSON.stringify({ version: 1, lastReconciledAt: initialReconciledAt, processedMessages: [] })}\n`,
+    );
+    const agent = new SlackAgent({
+      botToken: "xoxb-test",
+      appToken: "xapp-test",
+      allowedUserIds: new Set(["U_ALLOWED"]),
+      agent: backend(mock(async () => "caught up")),
+      catchUp: { statePath, cooldownMs: 0, maxHistoryRequests: 2, now: () => now },
+    });
+    app.client.users.conversations.mockImplementationOnce(async () => ({
+      channels: [
+        { id: "D1", is_im: true },
+        { id: "D2", is_im: true },
+        { id: "D3", is_im: true },
+      ],
+    }));
+    app.client.conversations.history.mockImplementation(async () => ({ messages: [] }));
+
+    try {
+      await agent.start();
+      await waitUntil(() => app.client.conversations.history.mock.calls.length === 2);
+      await Bun.sleep(10);
+      expect(app.client.conversations.history).toHaveBeenCalledTimes(2);
+      expect(JSON.parse(await Bun.file(statePath).text()).lastReconciledAt).toBe(
+        initialReconciledAt,
+      );
+    } finally {
+      await agent.stop();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  test("catches unanswered DM/thread requests followed by chatter and human-replied channel mentions", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "slack-desk-catch-up-chatter-"));
+    const statePath = join(directory, "state.json");
+    const threadReplyStatePath = join(directory, "thread-replies.json");
+    const now = 1_710_000_000_000;
+    writeFileSync(
+      statePath,
+      `${JSON.stringify({ version: 1, lastReconciledAt: now - 60_000, processedMessages: [] })}\n`,
+    );
+    writeFileSync(
+      threadReplyStatePath,
+      `${JSON.stringify({
+        pending: [],
+        owners: [["C1:1709999900.000100", { userId: "U_ALLOWED", expiresAt: Date.now() + 60_000 }]],
+      })}\n`,
+    );
+    const run = mock(async (_request: unknown) => "caught up");
+    const reconciler = backend(run);
+    reconciler.listConversations = async () => [
+      {
+        conversationId: "C1:1709999900.000100",
+        sessionId: "session-1",
+        state: "inactive",
+        lastActiveAt: now - 120_000,
+      },
+    ];
+    const agent = new SlackAgent({
+      botToken: "xoxb-test",
+      appToken: "xapp-test",
+      allowedUserIds: new Set(["U_ALLOWED"]),
+      agent: reconciler,
+      threadReplyStatePath,
+      catchUp: { statePath, cooldownMs: 0, now: () => now },
+      random: () => 1,
+    });
+    app.client.users.conversations.mockImplementationOnce(async () => ({
+      channels: [
+        { id: "D1", is_im: true },
+        { id: "C2", is_im: false },
+      ],
+    }));
+    app.client.conversations.replies.mockImplementation(
+      async (options?: Record<string, unknown>) =>
+        options?.channel === "C1"
+          ? {
+              messages: [
+                { ts: "1709999950.000100", user: "U_ALLOWED", text: "please check staging" },
+                { ts: "1709999960.000100", user: "U_ALLOWED", text: "thanks!" },
+                { ts: "1709999965.000100", user: "U_DENIED", text: "fyi looking too" },
+              ],
+            }
+          : {
+              messages: [
+                {
+                  ts: "1709999970.000100",
+                  user: "U_ALLOWED",
+                  text: "<@U_BOT> offline mention with human reply",
+                },
+                { ts: "1709999975.000100", user: "U_COWORKER", text: "plus one from me" },
+              ],
+            },
+    );
+    app.client.conversations.history.mockImplementation(
+      async (options?: Record<string, unknown>) =>
+        options?.channel === "D1"
+          ? {
+              messages: [
+                { ts: "1709999940.000100", user: "U_ALLOWED", text: "offline dm request" },
+                { ts: "1709999945.000100", user: "U_DENIED", text: "trailing unauthorized" },
+              ],
+            }
+          : {
+              messages: [
+                {
+                  ts: "1709999970.000100",
+                  user: "U_ALLOWED",
+                  text: "<@U_BOT> offline mention with human reply",
+                  reply_count: 1,
+                },
+              ],
+            },
+    );
+
+    try {
+      await agent.start();
+      await waitUntil(() => run.mock.calls.length === 3);
+      expect(
+        run.mock.calls.map((call) => {
+          const request = call[0] as { conversationId: string; prompt: string };
+          return { conversationId: request.conversationId, prompt: request.prompt };
+        }),
+      ).toEqual([
+        { conversationId: "dm:D1", prompt: "offline dm request" },
+        { conversationId: "C1:1709999900.000100", prompt: channelPrompt("please check staging") },
+        {
+          conversationId: "C2:1709999970.000100",
+          prompt: channelPrompt("offline mention with human reply"),
+        },
+      ]);
+    } finally {
+      await agent.stop();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  test("dispatches caught-up turns concurrently without blocking sequentially on each LLM run", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "slack-desk-catch-up-concurrent-"));
+    const statePath = join(directory, "state.json");
+    const now = 1_710_000_000_000;
+    writeFileSync(
+      statePath,
+      `${JSON.stringify({ version: 1, lastReconciledAt: now - 60_000, processedMessages: [] })}\n`,
+    );
+    const first = deferred<string>();
+    const second = deferred<string>();
+    const started: string[] = [];
+    const run = mock(async (request: { conversationId: string }) => {
+      started.push(request.conversationId);
+      return request.conversationId === "dm:D1" ? first.promise : second.promise;
+    });
+    const agent = new SlackAgent({
+      botToken: "xoxb-test",
+      appToken: "xapp-test",
+      allowedUserIds: new Set(["U_ALLOWED"]),
+      agent: backend(run),
+      catchUp: { statePath, cooldownMs: 0, now: () => now },
+      random: () => 1,
+    });
+    app.client.users.conversations.mockImplementationOnce(async () => ({
+      channels: [
+        { id: "D1", is_im: true },
+        { id: "D2", is_im: true },
+      ],
+    }));
+    app.client.conversations.history.mockImplementation(
+      async (options?: Record<string, unknown>) =>
+        options?.channel === "D1"
+          ? { messages: [{ ts: "1709999980.000100", user: "U_ALLOWED", text: "first" }] }
+          : { messages: [{ ts: "1709999990.000100", user: "U_ALLOWED", text: "second" }] },
+    );
+
+    try {
+      await agent.start();
+      await waitUntil(() => started.length === 2);
+      expect(started).toEqual(["dm:D1", "dm:D2"]);
+      expect(JSON.parse(await Bun.file(statePath).text()).lastReconciledAt).toBe(now);
+      first.resolve("done 1");
+      second.resolve("done 2");
+    } finally {
+      first.resolve("done 1");
+      second.resolve("done 2");
       await agent.stop();
       rmSync(directory, { recursive: true, force: true });
     }
@@ -2235,9 +2443,16 @@ describe("SlackAgent transport", () => {
     expect(run).toHaveBeenCalledTimes(1);
   });
 
-  test("filters unsafe events and silently ignores unauthorized messages", async () => {
+  test("filters unsafe events and silently ignores unauthorized channel thread messages", async () => {
     const run = mock(async () => "response");
-    createAgent(run);
+    const operatorLogs: StructuredLog[] = [];
+    new SlackAgent({
+      botToken: "xoxb-test",
+      appToken: "xapp-test",
+      allowedUserIds: new Set(["U_ALLOWED"]),
+      agent: backend(run),
+      operatorLog: (record) => operatorLogs.push(record),
+    });
     const slack = client();
     const mention = app.handlers.get("app_mention")!;
     const message = app.handlers.get("message")!;
@@ -2287,17 +2502,6 @@ describe("SlackAgent transport", () => {
       },
       client: slack,
     });
-    await message({
-      body: { event_id: "E_DENIED_DM" },
-      event: {
-        channel_type: "im",
-        user: "U_DENIED",
-        text: "denied direct message",
-        channel: "D1",
-        ts: "14",
-      },
-      client: slack,
-    });
 
     expect(run).toHaveBeenCalledTimes(1);
     expect(slack.chat.postMessage).toHaveBeenCalledTimes(1);
@@ -2305,6 +2509,76 @@ describe("SlackAgent transport", () => {
       expect.objectContaining({ text: "You are not authorized to use this agent." }),
     );
     expect(slack.reactions.add).not.toHaveBeenCalled();
+    expect(operatorLogs).toEqual([]);
+  });
+
+  test("explains an unauthorized direct message once, then reacts to later messages", async () => {
+    const run = mock(async () => "response");
+    const operatorLogs: StructuredLog[] = [];
+    new SlackAgent({
+      botToken: "xoxb-test",
+      appToken: "xapp-test",
+      allowedUserIds: new Set(["U_ALLOWED"]),
+      agent: backend(run),
+      operatorLog: (record) => operatorLogs.push(record),
+    });
+    const slack = client();
+    const message = app.handlers.get("message")!;
+
+    await message({
+      body: { event_id: "E_DENIED_DM_1" },
+      event: {
+        channel_type: "im",
+        user: "U_DENIED",
+        text: "first unauthorized dm",
+        channel: "D1",
+        ts: "100",
+        client_msg_id: "M_DENIED_1",
+      },
+      client: slack,
+    });
+    await message({
+      body: { event_id: "E_DENIED_DM_2" },
+      event: {
+        channel_type: "im",
+        user: "U_DENIED",
+        text: "second unauthorized dm",
+        channel: "D1",
+        ts: "101",
+        client_msg_id: "M_DENIED_2",
+      },
+      client: slack,
+    });
+    await message({
+      body: { event_id: "E_DENIED_DM_2" },
+      event: {
+        channel_type: "im",
+        user: "U_DENIED",
+        text: "duplicate delivery",
+        channel: "D1",
+        ts: "101",
+        client_msg_id: "M_DENIED_2",
+      },
+      client: slack,
+    });
+
+    expect(run).not.toHaveBeenCalled();
+    expect(slack.chat.postMessage).toHaveBeenCalledTimes(1);
+    expect(slack.chat.postMessage).toHaveBeenCalledWith({
+      channel: "D1",
+      thread_ts: undefined,
+      text: "You are not authorized to use this agent.",
+    });
+    expect(slack.reactions.add).toHaveBeenCalledTimes(1);
+    expect(slack.reactions.add).toHaveBeenCalledWith({
+      channel: "D1",
+      timestamp: "101",
+      name: "no_entry",
+    });
+    expect(operatorLogs).toEqual([
+      { event: "unauthorized", channel: "D1" },
+      { event: "unauthorized", channel: "D1" },
+    ]);
   });
 
   test("restores channel-thread ownership from a persisted conversation after restart", async () => {
@@ -2722,6 +2996,51 @@ describe("SlackAgent transport", () => {
       slack.chat.postMessage.mock.calls[1]?.[0],
     );
     expect(slack.chat.update).not.toHaveBeenCalled();
+  });
+
+  test("caps chatOperation retry-after delays and stops cleanly during shutdown", async () => {
+    const agent = new SlackAgent({
+      botToken: "xoxb-test",
+      appToken: "xapp-test",
+      allowedUserIds: new Set(["U_ALLOWED"]),
+      agent: backend(mock(async () => "response")),
+    });
+    const slack = client();
+    const scheduledDelays: number[] = [];
+    const originalSetTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = ((
+      handler: Parameters<typeof setTimeout>[0],
+      delay?: number,
+      ...args: unknown[]
+    ) => {
+      if (typeof delay === "number") scheduledDelays.push(delay);
+      return originalSetTimeout(handler, delay, ...args);
+    }) as typeof setTimeout;
+
+    try {
+      slack.chat.postMessage.mockImplementationOnce(async () => {
+        throw {
+          data: {
+            error: "ratelimited",
+            response_metadata: { retryAfter: 3_600 },
+          },
+        };
+      });
+
+      const pending = app.handlers.get("app_mention")!({
+        body: { event_id: "E_RATE_LIMITED_SHUTDOWN" },
+        event: { user: "U_ALLOWED", text: "request", channel: "C1", ts: "40" },
+        client: slack,
+      });
+
+      await waitUntil(() => scheduledDelays.length > 0);
+      expect(scheduledDelays[0]).toBe(60_000);
+      await agent.stop();
+      await pending;
+      expect(slack.chat.postMessage).toHaveBeenCalledTimes(1);
+    } finally {
+      globalThis.setTimeout = originalSetTimeout;
+    }
   });
 
   test("publishes a final reply without an interim message", async () => {

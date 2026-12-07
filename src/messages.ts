@@ -96,12 +96,17 @@ export function channelThreadIntent(
 
 /** True when the end of an agent response appears to hand the turn back to a user. */
 export function awaitsThreadReply(text: string): boolean {
+  const withoutFencedCode = text.replace(/```[\s\S]*?```/g, "\u0000");
   const ending =
-    text
+    withoutFencedCode
       .trim()
       .split(/\n\s*\n/)
       .at(-1) ?? "";
-  return /\?|\b(?:let me know|which (?:one|option)|would you like|should I)\b/i.test(ending);
+  const prose = ending
+    .replace(/\u0000/g, "")
+    .replace(/`+[^`\n]*`+/g, "")
+    .replace(/<https?:\/\/[^>\n]+>|https?:\/\/[^\s<>()]*[^\s<>().,!?;:'"]/gi, "");
+  return /\?|\b(?:let me know|which (?:one|option)|would you like|should I)\b/i.test(prose);
 }
 
 /** A direct @address on the question overrides the requester as the expected respondent. */

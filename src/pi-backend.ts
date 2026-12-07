@@ -313,7 +313,12 @@ export class PiBackend implements AgentBackend {
       });
     }
     for (const [conversationId, entry] of this.sessions) {
-      const session = await entry.ready;
+      let session: AgentSession;
+      try {
+        session = await entry.ready;
+      } catch {
+        continue;
+      }
       summaries.set(conversationId, {
         conversationId,
         sessionId: session.sessionId,
@@ -642,16 +647,21 @@ export class PiBackend implements AgentBackend {
     const fresh = await this.createFreshSession(conversationId);
     const archiveName = `${this.sessionName(conversationId)}:reset:${this.now()}`;
 
-    if (previous) {
-      previous.setSessionName(archiveName);
-      previous.dispose();
-    } else if (previousInfo) {
-      SessionManager.open(previousInfo.path, this.sessionDir, this.workspace).appendSessionInfo(
-        archiveName,
-      );
-    }
+    try {
+      if (previous) {
+        previous.setSessionName(archiveName);
+        previous.dispose();
+      } else if (previousInfo) {
+        SessionManager.open(previousInfo.path, this.sessionDir, this.workspace).appendSessionInfo(
+          archiveName,
+        );
+      }
 
-    this.indexSession(conversationId, fresh);
+      this.indexSession(conversationId, fresh);
+    } catch (error) {
+      fresh.dispose();
+      throw error;
+    }
     const entry: CachedSession = {
       ready: Promise.resolve(fresh),
       session: fresh,

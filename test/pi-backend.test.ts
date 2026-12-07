@@ -829,4 +829,70 @@ describe("Pi session management", () => {
     expect(summaryAborted).toBe(false);
     backend.dispose();
   });
+
+  test("listConversations skips failed cached session promises without failing other conversations", async () => {
+    const controls: FakeSessionControls = { disposed: [], names: [] };
+    let failNext!: (error: Error) => void;
+    const failingReady = new Promise<AgentSession>((_resolve, reject) => {
+      failNext = reject;
+    });
+    const backend = new PiBackend(process.cwd(), {
+      sessionDir: "/tmp",
+      conversationStorePath: testConversationStorePath(),
+      sessionLister: async () => [sessionInfo({ name: "slack-agent:persisted" })],
+      freshSessionManagerFactory: () => SessionManager.inMemory(process.cwd()),
+      sessionFactory: async (manager) => {
+        if (controls.names.length === 0) {
+          controls.names.push("created-healthy");
+          return fakeSession(manager, controls);
+        }
+        return failingReady;
+      },
+    });
+
+    await backend.run({ conversationId: "healthy", requesterId: "user", prompt: "ok" });
+    const failingRun = backend.run({
+      conversationId: "broken",
+      requesterId: "user",
+      prompt: "fail",
+    });
+    const listing = backend.listConversations();
+    failNext(new Error("session init failed"));
+
+    await expect(failingRun).rejects.toThrow("session init failed");
+    const conversations = await listing;
+    expect(conversations.map((item) => item.conversationId).sort()).toEqual([
+      "healthy",
+      "persisted",
+    ]);
+    backend.dispose();
+  });
+
+  test("reset disposes the fresh session when archiving the previous file fails", async () => {
+    const controls: FakeSessionControls = { disposed: [], names: [] };
+    const missingDir = mkdtempSync(join(tmpdir(), "slack-pi-reset-fail-"));
+    temporaryDirectories.push(missingDir);
+    const createdIds: string[] = [];
+    const backend = new PiBackend(process.cwd(), {
+      sessionDir: missingDir,
+      conversationStorePath: testConversationStorePath(),
+      sessionLister: async () => [
+        sessionInfo({
+          // A directory path cannot be opened/appended as a session JSONL file.
+          path: missingDir,
+          name: "slack-agent:thread",
+        }),
+      ],
+      freshSessionManagerFactory: () => SessionManager.inMemory(process.cwd()),
+      sessionFactory: async (manager) => {
+        createdIds.push(manager.getSessionId());
+        return fakeSession(manager, controls);
+      },
+    });
+
+    await expect(backend.sessionCommand("thread", "reset")).rejects.toThrow();
+    expect(createdIds).toHaveLength(1);
+    expect(controls.disposed).toEqual(createdIds);
+    backend.dispose();
+  });
 });

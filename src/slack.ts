@@ -91,6 +91,7 @@ export class SlackAuthenticationError extends Error {
 }
 
 const MAX_CONCURRENT_RESPONSES = 8;
+const MAX_CHAT_RETRY_AFTER_SECONDS = 60;
 const MISSING_CONVERSATION_TTL_MS = 60_000;
 const WORKSPACE_REACTION_PROBABILITY = 0.2;
 const DEFAULT_CATCH_UP_LOOKBACK_MS = 24 * 60 * 60 * 1_000;
@@ -124,6 +125,7 @@ interface SlackHistoryMessage {
   username?: string;
   text?: string;
   reply_count?: number;
+  reply_users?: string[];
   files?: Array<SlackFileReference & { name?: string; title?: string; mimetype?: string }>;
 }
 
@@ -285,6 +287,7 @@ export class SlackAgent {
   private responseCapacityWarningLogged = false;
   private catchUpStore: SlackCatchUpStore | undefined;
   private catchUpTimer: ReturnType<typeof setTimeout> | undefined;
+  private readonly stopController = new AbortController();
   private stopping = false;
 
   constructor(private readonly options: SlackAgentOptions) {
@@ -369,7 +372,16 @@ export class SlackAgent {
         if (!threadTs || !(await this.ownsChannelThread(conversationId(event.channel, threadTs))))
           return;
       }
-      if (!this.options.allowedUserIds.has(event.user)) return;
+      const clientMessageId = "client_msg_id" in event ? event.client_msg_id : undefined;
+      if (!this.options.allowedUserIds.has(event.user)) {
+        if (
+          directMessage &&
+          this.acceptEvent(body.event_id, event.channel, event.ts, clientMessageId)
+        ) {
+          await this.deny(client, event.channel, threadTs, event.user, event.ts);
+        }
+        return;
+      }
       const rawText = "text" in event ? (event.text ?? "") : "";
       const id = conversationId(event.channel, threadTs);
       const pendingAnswer = !directMessage && this.threadReplies.expects(id, event.user);
@@ -382,7 +394,6 @@ export class SlackAgent {
             this.threadReplies.isOwner(id, event.user),
           );
       const files = eventFiles(event);
-      const clientMessageId = "client_msg_id" in event ? event.client_msg_id : undefined;
       if (
         (!intent.prompt && files.length === 0) ||
         !intent.respond ||
@@ -439,6 +450,7 @@ export class SlackAgent {
 
   async stop(): Promise<void> {
     this.stopping = true;
+    this.stopController.abort();
     if (this.catchUpTimer) clearTimeout(this.catchUpTimer);
     await this.app.stop();
   }
@@ -540,8 +552,14 @@ export class SlackAgent {
       });
     const historyRequestLimit = config.maxHistoryRequests ?? DEFAULT_CATCH_UP_MAX_HISTORY_REQUESTS;
     const candidates: CatchUpCandidate[] = [];
-    for (const target of uniqueTargets.slice(0, historyRequestLimit)) {
+    let historyRequests = 0;
+    for (const target of uniqueTargets) {
       if (this.stopping) return;
+      if (historyRequests >= historyRequestLimit) {
+        complete = false;
+        break;
+      }
+      historyRequests++;
       try {
         const messages = target.threadTs
           ? (
@@ -576,13 +594,51 @@ export class SlackAgent {
             timestamp > (target.handledThrough ?? 0)
           );
         });
-        const messagesToInspect =
-          target.directMessage || target.threadTs
-            ? boundedMessages.sort((left, right) => Number(right.ts) - Number(left.ts)).slice(0, 1)
-            : boundedMessages;
-        for (const message of messagesToInspect) {
-          const candidate = this.catchUpCandidate(target, message);
-          if (candidate && !store.hasProcessed(candidate.key)) candidates.push(candidate);
+        if (target.directMessage || target.threadTs) {
+          const newestFirst = [...boundedMessages].sort(
+            (left, right) => Number(right.ts) - Number(left.ts),
+          );
+          for (const message of newestFirst) {
+            if (this.isOwnBotMessage(message)) break;
+            const candidate = this.catchUpCandidate(target, message);
+            if (!candidate) continue;
+            if (!store.hasProcessed(candidate.key)) candidates.push(candidate);
+            break;
+          }
+        } else {
+          for (const message of boundedMessages) {
+            if (this.stopping) return;
+            const candidate = this.catchUpCandidate(target, message);
+            if (!candidate || store.hasProcessed(candidate.key)) continue;
+            if ((message.reply_count ?? 0) > 0) {
+              if (message.reply_users?.includes(this.botUserId)) continue;
+              if (historyRequests >= historyRequestLimit) {
+                complete = false;
+                break;
+              }
+              historyRequests++;
+              const threadTs = candidate.threadTs ?? message.ts!;
+              try {
+                const replies = (
+                  await this.slackOperation(
+                    this.app.client.conversations.replies({
+                      channel: target.channel,
+                      ts: threadTs,
+                      limit: 100,
+                    }),
+                  )
+                ).messages as SlackHistoryMessage[] | undefined;
+                if ((replies ?? []).some((reply) => this.isOwnBotMessage(reply))) continue;
+              } catch (error) {
+                const apiError = slackApiError(error);
+                if (apiError && INACCESSIBLE_CATCH_UP_ERRORS.has(apiError)) continue;
+                complete = false;
+                this.reportCatchUpError("Unable to read a Slack thread during catch-up", error);
+                continue;
+              }
+            }
+            candidates.push(candidate);
+          }
         }
       } catch (error) {
         const apiError = slackApiError(error);
@@ -600,6 +656,7 @@ export class SlackAgent {
       )
       .sort((left, right) => left.timestamp - right.timestamp)
       .slice(-maxMessages);
+    const dispatched: CatchUpCandidate[] = [];
     for (const candidate of selected) {
       if (this.stopping) return;
       if (
@@ -612,6 +669,9 @@ export class SlackAgent {
       ) {
         continue;
       }
+      if (candidate.threadTs && !candidate.directMessage) {
+        this.ownedChannelThreads.add(conversationId(candidate.channel, candidate.threadTs));
+      }
       if (candidate.threadTs && candidate.explicitRejoin) {
         this.threadReplies.setOwner(
           conversationId(candidate.channel, candidate.threadTs),
@@ -621,11 +681,23 @@ export class SlackAgent {
       if (candidate.pendingAnswer && candidate.threadTs) {
         this.threadReplies.clear(conversationId(candidate.channel, candidate.threadTs));
       }
-      await this.respondWithinLimit(this.app.client, candidate);
+      dispatched.push(candidate);
     }
     if (complete && !this.stopping) {
       store.markReconciled(reconciliationAt, reconciliationAt - lookbackMs);
     }
+    for (const candidate of dispatched) {
+      void this.respondWithinLimit(this.app.client, candidate).catch((error) =>
+        this.reportCatchUpError("Unable to handle caught-up Slack message", error),
+      );
+    }
+  }
+
+  private isOwnBotMessage(message: SlackHistoryMessage): boolean {
+    return (
+      (Boolean(this.botUserId) && message.user === this.botUserId) ||
+      (Boolean(this.botId) && message.bot_id === this.botId)
+    );
   }
 
   private catchUpCandidate(
@@ -665,7 +737,7 @@ export class SlackAgent {
       prompt = intent.prompt;
     } else if (!target.directMessage) {
       const mention = `<@${this.botUserId}>`;
-      if (!rawText.includes(mention) || (message.reply_count ?? 0) > 0) return undefined;
+      if (!rawText.includes(mention)) return undefined;
       prompt = stripBotMention(rawText, this.botUserId);
       threadTs = message.thread_ts ?? message.ts;
     }
@@ -1167,10 +1239,27 @@ export class SlackAgent {
       return await this.slackOperation(operation());
     } catch (error) {
       const retryAfter = this.retryAfterSeconds(error);
-      if (retryAfter === undefined) throw error;
-      await new Promise((resolve) => setTimeout(resolve, retryAfter * 1_000));
+      if (retryAfter === undefined || this.stopping) throw error;
+      const delayMs = Math.min(retryAfter, MAX_CHAT_RETRY_AFTER_SECONDS) * 1_000;
+      const completed = await this.waitForRetry(delayMs);
+      if (!completed || this.stopping) throw error;
       return this.slackOperation(operation());
     }
+  }
+
+  private waitForRetry(delayMs: number): Promise<boolean> {
+    if (this.stopping || this.stopController.signal.aborted) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve(false);
+      };
+      const timer = setTimeout(() => {
+        this.stopController.signal.removeEventListener("abort", onAbort);
+        resolve(true);
+      }, delayMs);
+      this.stopController.signal.addEventListener("abort", onAbort, { once: true });
+    });
   }
 
   private async bestEffortChatOperation<T>(operation: () => Promise<T>): Promise<T | undefined> {

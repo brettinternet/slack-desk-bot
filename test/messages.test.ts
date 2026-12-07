@@ -87,6 +87,19 @@ describe("Slack message helpers", () => {
     expect(channelThreadIntent("the second one", "U_BOT", true).respond).toBe(true);
     expect(awaitsThreadReply("I found two options. Which one should I use?")).toBe(true);
     expect(awaitsThreadReply("Production is healthy.")).toBe(false);
+    expect(awaitsThreadReply("See https://example.com/search?q=1&page=2 for details.")).toBe(false);
+    expect(awaitsThreadReply("See <https://example.com?foo=bar|search results>.")).toBe(false);
+    expect(awaitsThreadReply("See [docs](https://example.com?foo=bar).")).toBe(false);
+    expect(awaitsThreadReply("The field type is `foo?: string` and ternary `a ? b : c`.")).toBe(
+      false,
+    );
+    expect(
+      awaitsThreadReply(
+        "Why did it fail? Missing config.\n\n```ts\nconst x = a ? b : c;\n\nconst y = d ? e : f;\n```",
+      ),
+    ).toBe(false);
+    expect(awaitsThreadReply("Did you check https://example.com?foo=bar?")).toBe(true);
+    expect(awaitsThreadReply("Should I use `foo?: string`?")).toBe(true);
     expect(threadReplyRecipient("I sent <@U_CFB> a reminder. What time works?", "U_BRETT")).toBe(
       "U_BRETT",
     );
