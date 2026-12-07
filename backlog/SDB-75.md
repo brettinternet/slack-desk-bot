@@ -1,12 +1,12 @@
 ---
 id: SDB-75
 title: Replace brute-force schedule nextOccurrence() loop and add retention and cancellation to schedules and automations
-status: todo
+status: in-progress
 priority: medium
 labels: [performance, reliability]
 blocked_by: [SDB-61]
 created: 2026-12-07T17:22:59Z
-updated: 2026-12-07T17:22:59Z
+updated: 2026-12-07T17:39:30Z
 ---
 
 `ScheduleService` and `AutomationService` have synchronous event-loop stalls, unbounded state growth, excessive disk writes, and shutdown timeouts:
