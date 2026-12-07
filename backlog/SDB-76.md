@@ -6,7 +6,7 @@ priority: medium
 labels: [architecture]
 blocked_by: [SDB-59, SDB-64, SDB-65, SDB-66, SDB-68, SDB-71]
 created: 2026-12-07T17:23:00Z
-updated: 2026-12-07T18:14:49Z
+updated: 2026-12-07T18:27:26Z
 ---
 
 Two files—`src/slack.ts` (1,893 lines) and `src/brokered-commands.ts` (1,972 lines)—account for ~28% of the entire `src/` tree and mix unrelated responsibilities, making security audits, targeted changes, and unit testing harder than necessary.
@@ -23,7 +23,7 @@ Scope:
 
 ## Acceptance criteria
 
-- [ ] src/slack.ts is split into focused submodules (catch-up, delivery/publishing, DM/audit, conversation inspection) with SlackAgent acting as a concise facade under ~500 lines.
-- [ ] src/brokered-commands.ts is split into focused submodules (command runner, git inspection, system info, tool registration) with no single file exceeding ~500 lines.
-- [ ] All existing public interfaces, exports, and Slack transport independence from agent backends are preserved.
-- [ ] task check and the full task test suite pass with zero behavioral regressions.
+- [x] src/slack.ts is split into focused submodules (catch-up, delivery/publishing, DM/audit, conversation inspection) with SlackAgent acting as a concise facade under ~500 lines.
+- [x] src/brokered-commands.ts is split into focused submodules (command runner, git inspection, system info, tool registration) with no single file exceeding ~500 lines.
+- [x] All existing public interfaces, exports, and Slack transport independence from agent backends are preserved.
+- [x] task check and the full task test suite pass with zero behavioral regressions.
