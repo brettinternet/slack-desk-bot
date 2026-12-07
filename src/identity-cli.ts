@@ -1,5 +1,6 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { existsSync, realpathSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { type BrokeredCommandExecutor, runHardenedGit } from "./brokered-commands.ts";
 import {
   defaultGlobalIdentityPath,
   GitSlackIdentityResolver,
@@ -10,17 +11,31 @@ import {
   projectIdentityPath,
 } from "./git-slack-identities.ts";
 
-const execFileAsync = promisify(execFile);
 export const IDENTITY_USAGE =
   "Usage: slack-desk identities scan | list | link <slack-user-id> <git-email> [--global]";
 
-async function repositoryRoot(cwd: string): Promise<string> {
+function findEnclosingRepositoryRoot(cwd: string): string | undefined {
+  let current: string;
   try {
-    const { stdout } = await execFileAsync(
-      "/usr/bin/git",
-      ["-c", "safe.directory=*", "-C", cwd, "rev-parse", "--show-toplevel"],
-      { encoding: "utf8" },
-    );
+    current = realpathSync(cwd);
+  } catch {
+    return undefined;
+  }
+  while (true) {
+    if (existsSync(join(current, ".git"))) return current;
+    const parent = dirname(current);
+    if (parent === current) return undefined;
+    current = parent;
+  }
+}
+
+async function repositoryRoot(cwd: string, execute?: BrokeredCommandExecutor): Promise<string> {
+  const candidate = findEnclosingRepositoryRoot(cwd);
+  if (!candidate) {
+    throw new Error("Identity commands must run inside a Git repository");
+  }
+  try {
+    const stdout = await runHardenedGit(candidate, ["rev-parse", "--show-toplevel"], { execute });
     return stdout.trim();
   } catch {
     throw new Error("Identity commands must run inside a Git repository");
@@ -29,11 +44,16 @@ async function repositoryRoot(cwd: string): Promise<string> {
 
 export async function runIdentityCommand(
   args: readonly string[],
-  options: { cwd?: string; botToken?: string; output?: (line: string) => void } = {},
+  options: {
+    cwd?: string;
+    botToken?: string;
+    output?: (line: string) => void;
+    execute?: BrokeredCommandExecutor;
+  } = {},
 ): Promise<void> {
   const [command, ...rest] = args;
   const output = options.output ?? console.log;
-  const repository = await repositoryRoot(options.cwd ?? process.cwd());
+  const repository = await repositoryRoot(options.cwd ?? process.cwd(), options.execute);
 
   if (command === "list") {
     if (rest.length > 0) throw new Error(IDENTITY_USAGE);
@@ -61,7 +81,7 @@ export async function runIdentityCommand(
     // Fail visibly for missing scopes or authentication instead of reporting every author unresolved.
     const slackUsers = await loadSlackUsers(botToken);
     const resolver = new GitSlackIdentityResolver(async () => slackUsers);
-    const authors = await gitAuthors(repository);
+    const authors = await gitAuthors(repository, options.execute);
     if (authors.length === 0) output("No commit authors found.");
     for (const author of authors) {
       const identity = await resolver.resolve(repository, author.email);

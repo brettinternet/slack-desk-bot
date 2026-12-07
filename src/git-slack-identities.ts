@@ -1,11 +1,9 @@
-import { execFile } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { promisify } from "node:util";
 import { WebClient } from "@slack/web-api";
+import { type BrokeredCommandExecutor, runHardenedGit } from "./brokered-commands.ts";
 
-const execFileAsync = promisify(execFile);
 const MAX_IDENTITY_FILE_BYTES = 256 * 1024;
 const SLACK_DIRECTORY_CACHE_MS = 300_000;
 const SLACK_USER_ID = /^[UW][A-Z0-9]+$/;
@@ -198,21 +196,12 @@ export class GitSlackIdentityResolver {
 
 export async function gitAuthors(
   repository: string,
+  execute?: BrokeredCommandExecutor,
 ): Promise<Array<{ name: string; email: string }>> {
-  const { stdout } = await execFileAsync(
-    "/usr/bin/git",
-    [
-      "-c",
-      `safe.directory=${repository}`,
-      "-C",
-      repository,
-      "shortlog",
-      "--summary",
-      "--numbered",
-      "--email",
-      "--all",
-    ],
-    { encoding: "utf8", maxBuffer: 1024 * 1024 },
+  const stdout = await runHardenedGit(
+    repository,
+    ["shortlog", "--summary", "--numbered", "--email", "--all"],
+    { allowRepositoryMailmap: true, execute },
   );
   const authors = new Map<string, { name: string; email: string }>();
   for (const line of stdout.split("\n")) {

@@ -23,6 +23,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { signalProcessTree, terminateProcessTree } from "./cli-process.ts";
 import type { GitSlackIdentityResolver } from "./git-slack-identities.ts";
+import { gitSeatbeltProfile } from "./seatbelt.ts";
 import { isPathInWorkspace, isSensitiveWorkspacePath } from "./workspace-policy.ts";
 
 const COMMAND_TIMEOUT_MS = 10_000;
@@ -139,6 +140,10 @@ export interface BrokeredCommandSpec {
   arguments: string[];
   cwd: string;
   timeoutMs?: number;
+  sandbox?: {
+    kind: "git-read-only";
+    repository: string;
+  };
 }
 
 export interface BrokeredCommandResult {
@@ -176,7 +181,17 @@ export function executeBrokeredCommand(
 ): Promise<BrokeredCommandResult> {
   return new Promise((resolveCommand, rejectCommand) => {
     signal?.throwIfAborted();
-    const child = spawn(spec.executable, spec.arguments, {
+    const useGitSandbox = spec.sandbox?.kind === "git-read-only" && process.platform === "darwin";
+    const executable = useGitSandbox ? "/usr/bin/sandbox-exec" : spec.executable;
+    const arguments_ = useGitSandbox
+      ? [
+          "-p",
+          gitSeatbeltProfile({ repository: spec.sandbox!.repository }),
+          spec.executable,
+          ...spec.arguments,
+        ]
+      : spec.arguments;
+    const child = spawn(executable, arguments_, {
       cwd: spec.cwd,
       env: commandEnvironment(),
       stdio: ["ignore", "pipe", "pipe"],
@@ -257,7 +272,8 @@ export function executeBrokeredCommand(
   });
 }
 
-const BASE_GIT_ARGUMENTS = [
+const CORE_GIT_ARGUMENTS = [
+  "--no-pager",
   "-c",
   "color.ui=false",
   "-c",
@@ -275,35 +291,202 @@ const BASE_GIT_ARGUMENTS = [
   "-c",
   "core.hooksPath=/dev/null",
   "-c",
+  "core.attributesFile=/dev/null",
+  "-c",
+  "core.sshCommand=/usr/bin/false",
+  "-c",
+  "core.askPass=/usr/bin/false",
+  "-c",
+  "core.editor=/usr/bin/false",
+  "-c",
   "credential.helper=",
+  "-c",
+  "gpg.program=/usr/bin/false",
+  "-c",
+  "gpg.ssh.program=/usr/bin/false",
+  "-c",
+  "gpg.x509.program=/usr/bin/false",
+  "-c",
+  "log.showSignature=false",
+] as const;
+
+const BASE_GIT_ARGUMENTS = [
+  ...CORE_GIT_ARGUMENTS,
   "-c",
   "mailmap.file=/dev/null",
   "-c",
   "mailmap.blob=",
 ] as const;
 
+export interface HardenedGitOptions {
+  signal?: AbortSignal;
+  execute?: BrokeredCommandExecutor;
+  /** Permit `<repository>/.mailmap` while still overriding repo-configured `mailmap.file`/`mailmap.blob`. */
+  allowRepositoryMailmap?: boolean;
+}
+
+function neutralizeGitConfigKeys(configOutput: string): string[] {
+  const overrides = new Map<string, string>();
+  for (const record of configOutput.split("\0")) {
+    if (!record) continue;
+    const newline = record.indexOf("\n");
+    const key = newline === -1 ? record : record.slice(0, newline);
+    const firstDot = key.indexOf(".");
+    if (firstDot === -1) continue;
+    const lastDot = key.lastIndexOf(".");
+    const section = key.slice(0, firstDot).toLowerCase();
+    const variable = key.slice(lastDot + 1).toLowerCase();
+    const hasSubsection = firstDot !== lastDot;
+    const subsection = hasSubsection ? key.slice(firstDot + 1, lastDot) : undefined;
+
+    if (
+      section === "filter" &&
+      subsection !== undefined &&
+      (variable === "clean" ||
+        variable === "smudge" ||
+        variable === "process" ||
+        variable === "required")
+    ) {
+      if (subsection.includes("=")) {
+        throw new Error("Refusing to inspect repository with unsafe Git filter configuration key");
+      }
+      overrides.set(`filter.${subsection}.clean`, "");
+      overrides.set(`filter.${subsection}.smudge`, "");
+      overrides.set(`filter.${subsection}.process`, "");
+      overrides.set(`filter.${subsection}.required`, "false");
+    } else if (
+      section === "diff" &&
+      subsection !== undefined &&
+      (variable === "command" || variable === "textconv" || variable === "cachetextconv")
+    ) {
+      if (subsection.includes("=")) {
+        throw new Error("Refusing to inspect repository with unsafe Git diff configuration key");
+      }
+      overrides.set(`diff.${subsection}.command`, "");
+      overrides.set(`diff.${subsection}.textconv`, "");
+      overrides.set(`diff.${subsection}.cachetextconv`, "false");
+    } else if (section === "merge" && subsection !== undefined && variable === "driver") {
+      if (subsection.includes("=")) {
+        throw new Error("Refusing to inspect repository with unsafe Git merge configuration key");
+      }
+      overrides.set(`merge.${subsection}.driver`, "");
+    } else if (section === "credential" && subsection !== undefined && variable === "helper") {
+      if (subsection.includes("=")) {
+        throw new Error(
+          "Refusing to inspect repository with unsafe Git credential configuration key",
+        );
+      }
+      overrides.set(`credential.${subsection}.helper`, "");
+    } else if (section === "gpg" && subsection !== undefined && variable === "program") {
+      if (subsection.includes("=")) {
+        throw new Error("Refusing to inspect repository with unsafe Git gpg configuration key");
+      }
+      overrides.set(`gpg.${subsection}.program`, "/usr/bin/false");
+    } else if (section === "protocol" && subsection !== undefined && variable === "allow") {
+      if (subsection.includes("=")) {
+        throw new Error(
+          "Refusing to inspect repository with unsafe Git protocol configuration key",
+        );
+      }
+      overrides.set(`protocol.${subsection}.allow`, "never");
+    } else if (
+      section === "mailmap" &&
+      !hasSubsection &&
+      (variable === "file" || variable === "blob")
+    ) {
+      overrides.set("mailmap.file", "/dev/null");
+      overrides.set("mailmap.blob", "");
+    }
+  }
+
+  const arguments_: string[] = [];
+  for (const [key, value] of overrides) {
+    arguments_.push("-c", `${key}=${value}`);
+  }
+  return arguments_;
+}
+
+async function readGitConfigOverrides(
+  canonicalRepository: string,
+  signal: AbortSignal | undefined,
+): Promise<string[]> {
+  const result = await executeBrokeredCommand(
+    {
+      executable: GIT,
+      arguments: [
+        ...CORE_GIT_ARGUMENTS,
+        "-c",
+        `safe.directory=${canonicalRepository}`,
+        "-C",
+        canonicalRepository,
+        "config",
+        "--list",
+        "--includes",
+        "--null",
+      ],
+      cwd: canonicalRepository,
+      sandbox: { kind: "git-read-only", repository: canonicalRepository },
+    },
+    signal,
+  );
+  if (result.code !== 0) {
+    const detail =
+      result.stderr.trim() ||
+      result.stdout.trim() ||
+      `git config inspection exited with code ${result.code}`;
+    throw new Error(detail);
+  }
+  return neutralizeGitConfigKeys(result.stdout);
+}
+
 async function rawGit(
   repository: string,
   arguments_: readonly string[],
   signal: AbortSignal | undefined,
   execute: BrokeredCommandExecutor,
+  options: { allowRepositoryMailmap?: boolean } = {},
 ): Promise<BrokeredCommandResult> {
   const canonicalRepository = realpathSync(repository);
+  const configOverrides = await readGitConfigOverrides(canonicalRepository, signal);
+  const baseArguments = options.allowRepositoryMailmap ? CORE_GIT_ARGUMENTS : BASE_GIT_ARGUMENTS;
   return execute(
     {
       executable: GIT,
       arguments: [
-        ...BASE_GIT_ARGUMENTS,
+        ...baseArguments,
+        ...configOverrides,
         "-c",
         `safe.directory=${canonicalRepository}`,
         "-C",
         canonicalRepository,
         ...arguments_,
       ],
-      cwd: repository,
+      cwd: canonicalRepository,
+      sandbox: { kind: "git-read-only", repository: canonicalRepository },
     },
     signal,
   );
+}
+
+/** Run one read-only Git command with hardened config overrides and macOS Seatbelt confinement. */
+export async function runHardenedGit(
+  repository: string,
+  arguments_: readonly string[],
+  options: HardenedGitOptions = {},
+): Promise<string> {
+  const result = await rawGit(
+    repository,
+    arguments_,
+    options.signal,
+    options.execute ?? executeBrokeredCommand,
+    { allowRepositoryMailmap: options.allowRepositoryMailmap },
+  );
+  if (result.code !== 0) {
+    const detail =
+      result.stderr.trim() || result.stdout.trim() || `git exited with code ${result.code}`;
+    throw new Error(detail);
+  }
+  return result.stdout;
 }
 
 async function git(
@@ -343,6 +526,11 @@ async function requireRepositoryRoot(
   }
 
   const repository = realpathSync(candidate);
+  if (!statSync(join(repository, ".git"), { throwIfNoEntry: false })) {
+    throw new Error(
+      "repository must identify a Git repository root; refusing to inspect an enclosing repository",
+    );
+  }
   const root = (await git(repository, ["rev-parse", "--show-toplevel"], signal, execute)).trim();
   if (!root || realpathSync(root) !== repository) {
     throw new Error(
@@ -1218,11 +1406,11 @@ export async function runGitInspection(
       );
       let divergence = "No local upstream configured.";
       if (upstream.code === 0) {
-        const name = upstream.stdout.trim();
+        const name = revision(upstream.stdout.trim());
         const counts = (
           await git(
             repository,
-            ["rev-list", "--left-right", "--count", `${name}...HEAD`],
+            ["rev-list", "--left-right", "--count", `${name}...HEAD`, "--"],
             signal,
             execute,
           )

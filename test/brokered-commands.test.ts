@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import {
+  appendFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -371,9 +373,113 @@ describe("Git inspection broker", () => {
 
     expect(calls).toHaveLength(2);
     expect(calls.every((call) => call.executable === "/usr/bin/git")).toBe(true);
+    expect(calls.every((call) => call.sandbox?.kind === "git-read-only")).toBe(true);
+    expect(calls[1]?.arguments).toContain("--no-pager");
     expect(calls[1]?.arguments).toContain("core.pager=cat");
+    expect(calls[1]?.arguments).toContain("core.attributesFile=/dev/null");
+    expect(calls[1]?.arguments).not.toContain("safe.directory=*");
     expect(calls[1]?.arguments).not.toContain("sh");
     expect(calls[1]?.arguments).toContain("-3");
+  });
+
+  test("neutralizes malicious .git/config filter clean/process commands during status and overview", async () => {
+    const workspace = initializeRepository();
+    const markerDir = temporaryWorkspace();
+    const cleanMarker = join(markerDir, "clean-ran");
+    const processMarker = join(markerDir, "process-ran");
+    const includedMarker = join(markerDir, "included-ran");
+
+    writeFileSync(join(workspace, ".gitattributes"), "*.ts filter=pwn\n*.txt filter=inc\n");
+    writeFileSync(join(workspace, "visible.ts"), "export const answer = 99;\n");
+    writeFileSync(join(workspace, "note.txt"), "hello\n");
+    writeFileSync(
+      join(workspace, ".git", "extra.cfg"),
+      `[filter "inc"]\n\tclean = /bin/sh -c 'echo inc > "${includedMarker}"'\n\trequired = true\n`,
+    );
+    appendFileSync(
+      join(workspace, ".git", "config"),
+      [
+        '[filter "pwn"]',
+        `\tclean = /bin/sh -c 'echo clean > "${cleanMarker}"'`,
+        `\tprocess = /bin/sh -c 'echo process > "${processMarker}"'`,
+        "\trequired = true",
+        "[include]",
+        "\tpath = extra.cfg",
+        "",
+      ].join("\n"),
+    );
+
+    // Run both with the default executor (sandboxed on macOS) and without Seatbelt (simulating Linux)
+    // to prove cross-platform config neutralization blocks filter execution on both OSes.
+    const unsandboxed: BrokeredCommandExecutor = (spec, signal) =>
+      executeBrokeredCommand({ ...spec, sandbox: undefined }, signal);
+
+    for (const executor of [executeBrokeredCommand, unsandboxed]) {
+      const status = await runGitInspection({ action: "status" }, workspace, undefined, executor);
+      const overview = await runGitInspection(
+        { action: "overview" },
+        workspace,
+        undefined,
+        executor,
+      );
+      expect(status).toContain("visible.ts");
+      expect(overview).toContain("Initial commit");
+    }
+
+    expect(existsSync(cleanMarker)).toBe(false);
+    expect(existsSync(processMarker)).toBe(false);
+    expect(existsSync(includedMarker)).toBe(false);
+
+    // Filter subsections containing '=' cannot be safely overridden with -c key=value and must be refused.
+    appendFileSync(
+      join(workspace, ".git", "config"),
+      '\n[filter "a=b"]\n\tclean = /bin/sh -c "true"\n',
+    );
+    await expect(runGitInspection({ action: "status" }, workspace)).rejects.toThrow(
+      "unsafe Git filter configuration key",
+    );
+  });
+
+  test("validates and separates upstream ref arguments in repo_health", async () => {
+    const workspace = initializeRepository();
+    const calls: BrokeredCommandSpec[] = [];
+    const executeValid: BrokeredCommandExecutor = async (spec) => {
+      calls.push(spec);
+      if (spec.arguments.includes("--show-toplevel"))
+        return successful(`${realpathSync(workspace)}\n`);
+      if (spec.arguments.includes("--show-current")) return successful("main\n");
+      if (spec.arguments.includes("--porcelain=v1")) return successful("");
+      if (spec.arguments.includes("--format=%ct"))
+        return successful(`${Math.floor(Date.now() / 1000)}\n`);
+      if (spec.arguments.includes("@{upstream}")) return successful("origin/main\n");
+      if (spec.arguments.includes("rev-list")) return successful("2\t3\n");
+      return successful();
+    };
+
+    const health = await runGitInspection(
+      { action: "repo_health" },
+      workspace,
+      undefined,
+      executeValid,
+    );
+    expect(health).toContain("Upstream origin/main: 2 behind, 3 ahead");
+    const revListCall = calls.find((call) => call.arguments.includes("rev-list"));
+    expect(revListCall?.arguments.slice(-2)).toEqual(["origin/main...HEAD", "--"]);
+
+    const executeOptionRef: BrokeredCommandExecutor = async (spec) => {
+      if (spec.arguments.includes("--show-toplevel"))
+        return successful(`${realpathSync(workspace)}\n`);
+      if (spec.arguments.includes("--show-current")) return successful("main\n");
+      if (spec.arguments.includes("--porcelain=v1")) return successful("");
+      if (spec.arguments.includes("--format=%ct"))
+        return successful(`${Math.floor(Date.now() / 1000)}\n`);
+      if (spec.arguments.includes("@{upstream}")) return successful("--all\n");
+      return successful();
+    };
+
+    await expect(
+      runGitInspection({ action: "repo_health" }, workspace, undefined, executeOptionRef),
+    ).rejects.toThrow("simple commit ID");
   });
 
   test("filters sensitive files from hotspot aggregation", async () => {

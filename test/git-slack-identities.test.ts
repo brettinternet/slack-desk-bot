@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { BrokeredCommandExecutor, BrokeredCommandSpec } from "../src/brokered-commands.ts";
 import {
   GitSlackIdentityResolver,
   gitAuthors,
@@ -10,6 +11,7 @@ import {
   loadExplicitIdentities,
   projectIdentityPath,
 } from "../src/git-slack-identities.ts";
+import { runIdentityCommand } from "../src/identity-cli.ts";
 
 const temporaryDirectories: string[] = [];
 
@@ -145,5 +147,55 @@ describe("Git-to-Slack identities", () => {
     expect(await gitAuthors(repository)).toEqual([
       { name: "Canonical Name", email: "canonical@example.com" },
     ]);
+  });
+
+  test("runs gitAuthors and identity-cli with hardened read-only Git arguments without safe.directory=*", async () => {
+    const repository = temporaryDirectory();
+    execFileSync("/usr/bin/git", ["init", "-q", "-b", "main", repository]);
+    execFileSync("/usr/bin/git", ["-C", repository, "config", "user.name", "Author"]);
+    execFileSync("/usr/bin/git", ["-C", repository, "config", "user.email", "author@example.com"]);
+    writeFileSync(join(repository, "file.txt"), "content\n");
+    execFileSync("/usr/bin/git", ["-C", repository, "add", "file.txt"]);
+    execFileSync("/usr/bin/git", ["-C", repository, "commit", "-q", "-m", "Initial"]);
+    const nestedDir = join(repository, "sub", "dir");
+    mkdirSync(nestedDir, { recursive: true });
+    const canonicalRepo = realpathSync(repository);
+
+    const authorCalls: BrokeredCommandSpec[] = [];
+    const authorExecute: BrokeredCommandExecutor = async (spec) => {
+      authorCalls.push(spec);
+      return { stdout: "     1\tAuthor <author@example.com>\n", stderr: "", code: 0, signal: null };
+    };
+    expect(await gitAuthors(repository, authorExecute)).toEqual([
+      { name: "Author", email: "author@example.com" },
+    ]);
+    expect(authorCalls).toHaveLength(1);
+    expect(authorCalls[0]?.executable).toBe("/usr/bin/git");
+    expect(authorCalls[0]?.sandbox).toEqual({ kind: "git-read-only", repository: canonicalRepo });
+    expect(authorCalls[0]?.arguments).toContain("--no-pager");
+    expect(authorCalls[0]?.arguments).toContain("core.hooksPath=/dev/null");
+    expect(authorCalls[0]?.arguments).toContain("core.fsmonitor=false");
+    expect(authorCalls[0]?.arguments).toContain("core.attributesFile=/dev/null");
+    expect(authorCalls[0]?.arguments).toContain(`safe.directory=${canonicalRepo}`);
+    expect(authorCalls[0]?.arguments).not.toContain("safe.directory=*");
+
+    const cliCalls: BrokeredCommandSpec[] = [];
+    const output: string[] = [];
+    const cliExecute: BrokeredCommandExecutor = async (spec) => {
+      cliCalls.push(spec);
+      return { stdout: `${canonicalRepo}\n`, stderr: "", code: 0, signal: null };
+    };
+    await runIdentityCommand(["list"], {
+      cwd: nestedDir,
+      output: (line) => output.push(line),
+      execute: cliExecute,
+    });
+    expect(cliCalls).toHaveLength(1);
+    expect(cliCalls[0]?.executable).toBe("/usr/bin/git");
+    expect(cliCalls[0]?.sandbox).toEqual({ kind: "git-read-only", repository: canonicalRepo });
+    expect(cliCalls[0]?.arguments).toContain("--no-pager");
+    expect(cliCalls[0]?.arguments).toContain("core.hooksPath=/dev/null");
+    expect(cliCalls[0]?.arguments).toContain(`safe.directory=${canonicalRepo}`);
+    expect(cliCalls[0]?.arguments).not.toContain("safe.directory=*");
   });
 });
