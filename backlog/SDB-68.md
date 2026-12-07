@@ -1,11 +1,11 @@
 ---
 id: SDB-68
 title: Add immediate Slack working acknowledgement reaction for active requests
-status: in-progress
+status: done
 priority: medium
 labels: [product, ux]
 created: 2026-12-07T17:22:06Z
-updated: 2026-12-07T17:53:36Z
+updated: 2026-12-07T17:54:10Z
 ---
 
 `createRequestStatus()` in `src/slack.ts:1441-1451` currently has no-op `onQueued` and `onStarted` callbacks, leaving Slack users with complete silence for 1–5 minutes until the final answer posts. `docs/slack-agent-status-research.md` already identified a temporary reaction (such as `:eyes:` or `:hourglass_flowing_sand:`) as the zero-manifest-risk acknowledgement option because `reactions:write` is already granted.
