@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { DirectMessage } from "./agent.ts";
 import { MAX_DIRECT_MESSAGE_CHARACTERS } from "./direct-message-tool.ts";
 import { JsonStateStore } from "./json-file.ts";
+import { LOCAL_OPERATOR_ID } from "./local-protocol.ts";
 import { type LogWriter, writeStructuredLog } from "./log.ts";
 
 export type Recurrence = { time: string; timezone: string; weekdays?: number[] };
@@ -140,6 +141,7 @@ export class ScheduleService {
     path: string,
     private readonly send: (message: DirectMessage, creatorId?: string) => Promise<unknown>,
     private readonly now: () => number = Date.now,
+    private readonly canRun: (creatorId: string) => boolean = () => true,
     private readonly log: LogWriter = writeStructuredLog,
   ) {
     this.store = new JsonStateStore<{ version: 1; schedules: Schedule[] }>({
@@ -326,6 +328,24 @@ export class ScheduleService {
     for (const item of this.items.values()) {
       if (this.stopped || item.status !== "active" || Date.parse(item.nextAt) > this.now())
         continue;
+      if (item.creatorId !== LOCAL_OPERATOR_ID && !this.canRun(item.creatorId)) {
+        const previousStatus = item.status;
+        const previousNextAt = item.nextAt;
+        const previousError = item.lastError;
+        if (item.recurrence)
+          item.nextAt = nextOccurrence(item.recurrence, this.now(), Date.parse(item.nextAt));
+        else item.status = "failed";
+        item.lastError = "Schedule creator is not allowed";
+        try {
+          this.save();
+        } catch (error) {
+          item.status = previousStatus;
+          item.nextAt = previousNextAt;
+          item.lastError = previousError;
+          throw error;
+        }
+        continue;
+      }
       // Commit the claimed slot before calling Slack: restart cannot send the same slot twice.
       const claimedAt = Date.parse(item.nextAt);
       const previousStatus = item.status;
@@ -342,12 +362,18 @@ export class ScheduleService {
       try {
         await this.send(
           { userId: item.userId, text: item.text },
-          item.authorId === "local-operator" ? undefined : item.authorId,
+          item.authorId === LOCAL_OPERATOR_ID ? undefined : item.authorId,
         );
         delete item.lastError;
       } catch (error) {
         item.lastError = error instanceof Error ? error.message : "Delivery failed";
         if (!item.recurrence) item.status = "failed";
+        this.log({
+          event: "operator_error",
+          component: "schedules",
+          message: "Scheduled DM delivery failed",
+          error_type: error instanceof Error ? error.name : "UnknownError",
+        });
       }
       this.save();
     }

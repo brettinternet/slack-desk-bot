@@ -219,6 +219,12 @@ export class AbuseGate {
     return removed;
   }
 
+  /** Reports whether the user is currently subject to an operator block or cooldown. */
+  isBlocked(userId: string): boolean {
+    this.expire(this.now());
+    return !this.options.operatorUserIds.has(userId) && this.blocks.has(userId);
+  }
+
   /** Authorizes bounded elevated budgets, including high-budget requests, for a limited time. */
   grant(userId: string, durationMs: number): ElevatedGrant {
     this.assertUser(userId);
@@ -393,18 +399,18 @@ const REPEATED_UNIT = /((?=\S{0,9}[\p{L}\p{N}])\S{1,10}?\s?)\1{49,}/u;
 const FAN_OUT_AUDIENCE =
   /\b(?:dm|message|ping|notify|text|email|remind|spam)\s+(?:every(?:one|body)|all\s+(?:the\s+)?(?:users|members|people|employees|staff))\b/i;
 const FAN_OUT_COUNT =
-  /\b(?:send|post|repeat|run|do|create|schedule|ping|message|dm|spam|generate|write|make)\b[^.?!\n]{0,40}?\b(\d{2,}|dozens|hundreds|thousands)\s+(?:of\s+)?(?:times|messages|dms|pings|reminders|schedules|automations|watches|copies|posts|replies|variations)\b(?!\s+(?:slower|faster|more|less|larger|bigger|smaller|longer|shorter|as)\b)/i;
+  /\b(?:send|post|repeat|run|do|create|schedule|ping|message|dm|spam|generate|write|make)\b[^.?!\n]{0,40}?\b(\d{2,}|dozens|hundreds|thousands)\s+(?:of\s+)?(?:times|messages|dms|pings|reminders|schedules|automations|watches|copies|posts|replies|variations)\b(?!\s+(?:slower|faster|more|less|larger|bigger|smaller|longer|shorter|as)\b)/gi;
 const MAX_LINKS = 12;
 const MAX_MENTIONS = 5;
 const FAN_OUT_MINIMUM = 10;
 
-/** Narrow, explainable spam rules; pasted code blocks are exempt from repetition checks. */
+/** Narrow, explainable spam rules; pasted code blocks are exempt from link, mention, and repetition checks. */
 export function isSpam(prompt: string, fileCount: number): boolean {
   if (fileCount === 0 && !/[\p{L}\p{N}]/u.test(prompt.replace(NOISE, ""))) return true;
-  if (new Set(prompt.match(LINK) ?? []).size > MAX_LINKS) return true;
-  if (new Set(prompt.match(MENTION) ?? []).size > MAX_MENTIONS) return true;
 
   const prose = prompt.replace(FENCED_CODE, " ");
+  if (new Set(prose.match(LINK) ?? []).size > MAX_LINKS) return true;
+  if (new Set(prose.match(MENTION) ?? []).size > MAX_MENTIONS) return true;
   if (REPEATED_UNIT.test(prose)) return true;
   const words = normalizePrompt(prose).split(" ").filter(Boolean);
   if (words.length >= 30 && maxCount(words) / words.length >= 0.5) return true;
@@ -415,9 +421,11 @@ export function isSpam(prompt: string, fileCount: number): boolean {
   const repeatedLine = maxCount(lines);
   if (repeatedLine >= 10 && repeatedLine / lines.length >= 0.5) return true;
 
-  if (FAN_OUT_AUDIENCE.test(prose)) return true;
-  const fanOut = FAN_OUT_COUNT.exec(prose)?.[1];
-  return fanOut !== undefined && countValue(fanOut) >= FAN_OUT_MINIMUM;
+  if (FAN_OUT_AUDIENCE.test(prompt)) return true;
+  for (const match of prompt.matchAll(FAN_OUT_COUNT)) {
+    if (countValue(match[1]!) >= FAN_OUT_MINIMUM) return true;
+  }
+  return false;
 }
 
 const HIGH_BUDGET_PHRASES = [
@@ -429,7 +437,7 @@ const HIGH_BUDGET_PHRASES = [
   /\b(?:use|call|make|run|do)\s+(?:as many|unlimited|lots of|tons of|a ton of|hundreds of|thousands of)\s+(?:tools?|tool calls|searches|queries|lookups)\b/i,
   /\b(?:never|don'?t|do not)\s+stop\s+(?:searching|researching|looking|digging|querying)\b/i,
   /\b(?:search|research|look|dig|query)(?:ing)?\b[^.?!\n]{0,30}\b(?:indefinitely|forever|without (?:stopping|limits?))\b/i,
-  /\bevery\s+(?:single\s+)?(?:source|website|web page|search result|article|paper|citation)\b/i,
+  /\bevery\s+(?:single\s+)?(?:source(?![\s-]+(?:files?|modules?|code|dir(?:ector(?:y|ies))?|folders?|trees?|maps?|lines?|packages?|paths?|repos?(?:itor(?:y|ies))?|roots?|scripts?|tests?|branch(?:es)?|commits?)\b)|website|web page|search result|article|paper|citation)\b/i,
 ];
 const HIGH_BUDGET_COUNT =
   /\b(\d{2,}|dozens|hundreds|thousands)\+?\s+(?:different\s+|separate\s+|unique\s+|distinct\s+)?(?:sources|searches|web searches|queries|tool calls|tool uses|lookups|websites|sites|web pages|references|citations|articles|papers)\b/gi;
@@ -440,9 +448,8 @@ const HIGH_BUDGET_MINIMUM = 20;
  * engineering questions ("explain in depth", "search the codebase for every caller") do not match.
  */
 export function isHighBudget(prompt: string): boolean {
-  const prose = prompt.replace(FENCED_CODE, " ");
-  if (HIGH_BUDGET_PHRASES.some((pattern) => pattern.test(prose))) return true;
-  for (const match of prose.matchAll(HIGH_BUDGET_COUNT)) {
+  if (HIGH_BUDGET_PHRASES.some((pattern) => pattern.test(prompt))) return true;
+  for (const match of prompt.matchAll(HIGH_BUDGET_COUNT)) {
     if (countValue(match[1]!) >= HIGH_BUDGET_MINIMUM) return true;
   }
   return false;

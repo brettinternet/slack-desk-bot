@@ -50,16 +50,26 @@ describe("abuse content rules", () => {
       "DM everyone in the workspace about the outage",
       "send 50 messages to the channel",
       "please ping hundreds of times",
+      "```\nDM everyone in the workspace\n```",
+      "```text\nsend 50 messages to the channel\n```",
     ])
       expect(isSpam(prompt, 0)).toBe(true);
   });
 
   test("accepts ordinary engineering requests, pasted logs, and file-only messages", () => {
     const log = Array.from({ length: 20 }, () => "WARN retrying connection").join("\n");
+    const fencedLinks = Array.from({ length: 15 }, (_, index) => `https://x.test/${index}`).join(
+      "\n",
+    );
+    const fencedMentions = ["U1A", "U2B", "U3C", "U4D", "U5E", "U6F", "U7G"]
+      .map((id) => `<@${id}>`)
+      .join(" ");
     for (const prompt of [
       "Why is the build 10 times slower after the upgrade?",
       "Run the flaky test case and tell me what fails",
       `Why does this keep happening?\n\`\`\`\n${log}\n\`\`\``,
+      `Review these package links:\n\`\`\`json\n${fencedLinks}\n\`\`\``,
+      `Parse this Slack export:\n\`\`\`\n${fencedMentions}\n\`\`\``,
       "Compare https://a.test/1 and https://b.test/2 with <@U1A> and <@U2B>",
       "=".repeat(80) + "\nerror: missing semicolon",
     ])
@@ -77,6 +87,8 @@ describe("abuse content rules", () => {
       "Search the entire web for mentions of our product",
       "Don't stop searching until you have everything",
       "Check every single source you can find",
+      "```\nresearch everything exhaustively\n```",
+      "Follow these steps:\n```md\nUse as many sources as possible and cite 30 sources\n```",
     ])
       expect(isHighBudget(prompt)).toBe(true);
   });
@@ -89,6 +101,9 @@ describe("abuse content rules", () => {
       "Deep dive into why the deploy failed yesterday",
       "Check these 3 sources and summarize the differences",
       "Look at the last 15 commits and summarize what changed",
+      "check every source file for X",
+      "audit every source module for unsafe exec calls",
+      "inspect every source directory in this repo",
     ])
       expect(isHighBudget(prompt)).toBe(false);
   });
@@ -187,5 +202,22 @@ describe("AbuseGate", () => {
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
+  });
+
+  test("reports active blocks via isBlocked and allows ordinary source-file prompts without strikes", () => {
+    let now = 1_000;
+    const target = gate({ now: () => now });
+    expect(target.isBlocked("UUSER")).toBe(false);
+    target.block("UUSER", 60_000);
+    expect(target.isBlocked("UUSER")).toBe(true);
+    expect(target.isBlocked("UOPERATOR")).toBe(false);
+    now += 60_000;
+    expect(target.isBlocked("UUSER")).toBe(false);
+
+    expect(ask(target, "check every source file for X")).toMatchObject({ allowed: true });
+    expect(ask(target, "audit every source module for Y")).toMatchObject({ allowed: true });
+    expect(ask(target, "inspect every source directory for Z")).toMatchObject({ allowed: true });
+    expect(target.snapshot().blocks).toEqual([]);
+    expect(target.snapshot().events).toEqual([]);
   });
 });

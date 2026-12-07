@@ -16,6 +16,7 @@ import { ConversationCoordinator } from "./conversation-coordinator.ts";
 import { checkClaudeReadiness, checkCodexReadiness, checkPiReadiness } from "./doctor.ts";
 import { HealthState, startHealthServer } from "./health.ts";
 import { LocalControlServer } from "./local-control.ts";
+import { LOCAL_OPERATOR_ID } from "./local-protocol.ts";
 import { loadSlackUsers, type SlackDirectoryUser } from "./git-slack-identities.ts";
 import { findPeople, type PersonMatch } from "./people-lookup.ts";
 import { type LogWriter, writeStructuredLog } from "./log.ts";
@@ -172,6 +173,9 @@ export async function startApplication(
       return slack.sendDirectMessage(message, creatorId);
     },
     Date.now,
+    (creatorId) =>
+      creatorId === LOCAL_OPERATOR_ID ||
+      (config.allowedUserIds.has(creatorId) && !abuse.isBlocked(creatorId)),
     log,
   );
   const linearConfigured = Boolean(config.mcp?.config.servers.linear?.allowedTools.get_issue);

@@ -1,12 +1,15 @@
 import { describe, expect, mock, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import type { AutomationService } from "../src/automations.ts";
+import type { AbuseGate } from "../src/abuse-gate.ts";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { QueueSnapshot } from "../src/agent.ts";
 import { resolveServiceStatePaths, resolveStateDir, startApplication } from "../src/application.ts";
 import type { Config } from "../src/config.ts";
 import type { StructuredLog } from "../src/log.ts";
+import type { ScheduleService } from "../src/schedules.ts";
 import { SlackAuthenticationError } from "../src/slack.ts";
 
 const queue: QueueSnapshot = {
@@ -366,6 +369,101 @@ describe("application startup", () => {
       await new Promise<void>((resolve, reject) =>
         occupied.close((error) => (error ? reject(error) : resolve())),
       );
+    }
+  });
+
+  test("blocks scheduled DMs for removed or abuse-blocked creators while allowing local-operator", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "slack-desk-app-schedules-"));
+    const socketPath = join(dir, "control.sock");
+    const past = "2020-01-01T00:00:00.000Z";
+    writeFileSync(
+      join(dir, "schedules.json"),
+      JSON.stringify({
+        version: 1,
+        schedules: [
+          {
+            id: "removed",
+            creatorId: "U_REMOVED",
+            authorId: "U_REMOVED",
+            userId: "U0BOB",
+            text: "removed user msg",
+            nextAt: past,
+            status: "active",
+          },
+          {
+            id: "blocked",
+            creatorId: "U_BLOCKED",
+            authorId: "U_BLOCKED",
+            userId: "U0BOB",
+            text: "blocked user msg",
+            nextAt: past,
+            status: "active",
+          },
+          {
+            id: "operator",
+            creatorId: "local-operator",
+            authorId: "local-operator",
+            userId: "U0BOB",
+            text: "operator msg",
+            nextAt: past,
+            status: "active",
+          },
+        ],
+      }),
+    );
+    writeFileSync(
+      join(dir, "abuse-state.json"),
+      JSON.stringify({
+        version: 1,
+        blocks: [{ userId: "U_BLOCKED", kind: "block", createdAt: 1_000 }],
+        grants: [],
+      }),
+    );
+
+    const sent: string[] = [];
+    let schedules: ScheduleService | undefined;
+    let abuse: AbuseGate | undefined;
+    try {
+      const application = await startApplication(
+        {
+          ...config(),
+          socketPath,
+          allowedUserIds: new Set(["U_TEST", "U_BLOCKED"]),
+        },
+        {
+          piReady: async () => "Pi ready",
+          createBackend: () => backend(),
+          createSlackAgent: (options) => {
+            schedules = options.schedules;
+            abuse = options.abuse;
+            return {
+              start: async () => {},
+              stop: async () => {},
+              sendDirectMessage: async (message) => {
+                sent.push(message.text);
+                return {
+                  channel: "D1",
+                  recipientId: message.userId,
+                  recipientName: "Bob",
+                  ts: "1",
+                };
+              },
+            };
+          },
+          createLocalControl: () => ({ start: async () => {}, stop: async () => {} }),
+        },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      await application.stop();
+
+      expect(abuse?.isBlocked("U_BLOCKED")).toBe(true);
+      expect(sent).toEqual(["operator msg"]);
+      const items = schedules!.list("local-operator", true);
+      expect(items.find((item) => item.id === "removed")?.status).toBe("failed");
+      expect(items.find((item) => item.id === "blocked")?.status).toBe("failed");
+      expect(items.find((item) => item.id === "operator")?.status).toBe("completed");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

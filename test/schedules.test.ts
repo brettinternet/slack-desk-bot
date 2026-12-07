@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { nextOccurrence, ScheduleService } from "../src/schedules.ts";
+import type { StructuredLog } from "../src/log.ts";
 
 const path = () => join(mkdtempSync(join(tmpdir(), "slack-desk-schedules-")), "schedules.json");
 const tick = () => new Promise((resolve) => setTimeout(resolve, 30));
@@ -244,5 +245,83 @@ describe("scheduled DMs", () => {
         "U0A",
       ),
     ).toThrow("HH:mm");
+  });
+
+  test("skips or fails disallowed user schedules while local-operator schedules still fire", async () => {
+    const filename = path();
+    let now = Date.parse("2026-01-01T08:00:00Z");
+    const allowed = new Set(["U0ALICE"]);
+    const sent: string[] = [];
+    const service = new ScheduleService(
+      filename,
+      async (message) => {
+        sent.push(message.text);
+      },
+      () => now,
+      (creatorId) => allowed.has(creatorId),
+    );
+    const once = service.create(
+      { userId: "U0BOB", text: "alice once", at: "2026-01-01T09:00:00Z" },
+      "U0ALICE",
+    );
+    const daily = service.create(
+      { userId: "U0BOB", text: "alice daily", recurrence: { time: "09:00", timezone: "UTC" } },
+      "U0ALICE",
+    );
+    service.create(
+      { userId: "U0BOB", text: "operator once", at: "2026-01-01T09:00:00Z" },
+      "local-operator",
+    );
+    allowed.delete("U0ALICE");
+    now = Date.parse("2026-01-01T09:01:00Z");
+    service.start();
+    await tick();
+    await service.stop();
+
+    expect(sent).toEqual(["operator once"]);
+    const items = service.list("local-operator", true);
+    expect(items.find((item) => item.id === once.id)).toMatchObject({
+      status: "failed",
+      lastError: "Schedule creator is not allowed",
+    });
+    expect(items.find((item) => item.id === daily.id)).toMatchObject({
+      status: "active",
+      nextAt: "2026-01-02T09:00:00.000Z",
+      lastError: "Schedule creator is not allowed",
+    });
+  });
+
+  test("emits structured operator_error logs on delivery failure without leaking message text", async () => {
+    const filename = path();
+    let now = Date.parse("2026-01-01T08:00:00Z");
+    const logs: StructuredLog[] = [];
+    const secretText = "top-secret-schedule-payload";
+    const service = new ScheduleService(
+      filename,
+      async () => {
+        throw new TypeError(`Slack failed for ${secretText}`);
+      },
+      () => now,
+      () => true,
+      (record) => logs.push(record),
+    );
+    service.create(
+      { userId: "U0BOB", text: secretText, recurrence: { time: "09:00", timezone: "UTC" } },
+      "U0ALICE",
+    );
+    now = Date.parse("2026-01-01T09:01:00Z");
+    service.start();
+    await tick();
+    await service.stop();
+
+    expect(logs).toEqual([
+      {
+        event: "operator_error",
+        component: "schedules",
+        message: "Scheduled DM delivery failed",
+        error_type: "TypeError",
+      },
+    ]);
+    expect(JSON.stringify(logs)).not.toContain(secretText);
   });
 });
