@@ -1,11 +1,11 @@
 ---
 id: SDB-65
 title: Eliminate Pi narration concatenation and summarize long channel replies out-of-band
-status: todo
+status: in-progress
 priority: high
 labels: [performance, product]
 created: 2026-12-07T17:22:05Z
-updated: 2026-12-07T17:22:05Z
+updated: 2026-12-07T17:29:28Z
 ---
 
 Two interacting behaviors inflate latency, token spend, and session context pollution on shared-channel replies:
