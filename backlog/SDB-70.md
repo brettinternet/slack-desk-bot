@@ -5,7 +5,7 @@ status: in-progress
 priority: medium
 labels: [product, reliability]
 created: 2026-12-07T17:22:07Z
-updated: 2026-12-07T17:54:35Z
+updated: 2026-12-07T18:04:32Z
 ---
 
 Per-turn budget enforcement (`src/agent.ts:575-597`) has two cost-control blind spots:
@@ -23,7 +23,11 @@ Scope:
 
 ## Acceptance criteria
 
-- [ ] ClaudeBackend (and CodexBackend where supported) reports incremental streamed output deltas to observer.onOutput() so output_budget aborts mid-response.
-- [ ] TurnBudget and AbuseGate enforce per-turn and rolling per-user token/cost limits for non-operator users, with elevated grants raising limits cleanly.
-- [ ] Pi, Claude, and Codex backends report available token/cost usage into the shared observer without breaking backends or providers that omit cost fields.
-- [ ] Unit tests in agent, abuse-gate, claude-backend, and codex-backend pass alongside task check and task test.
+- [x] ClaudeBackend (and CodexBackend where supported) reports incremental streamed output deltas to observer.onOutput() so output_budget aborts mid-response.
+      Evidence: ClaudeBackend passes --include-partial-messages and reports stream_event text_delta chunks to observer.onOutput(); CodexBackend reports incremental item.updated/item.delta chunks without double-counting on completion; verified mid-response output_budget aborts in test/claude-backend.test.ts and test/codex-backend.test.ts (commit 8cc499b).
+- [x] TurnBudget and AbuseGate enforce per-turn and rolling per-user token/cost limits for non-operator users, with elevated grants raising limits cleanly.
+      Evidence: TurnBudget enforces optional maxTokens/maxCostUsd via budgetedObserver (token_budget/cost_budget) and AbuseGate enforces rolling hourly/daily per-user token/USD limits with remaining-budget clamping, usage_budget rejection, operator exemption, and elevated grants raising limits cleanly; verified in test/agent.test.ts and test/abuse-gate.test.ts (commit 8cc499b).
+- [x] Pi, Claude, and Codex backends report available token/cost usage into the shared observer without breaking backends or providers that omit cost fields.
+      Evidence: PiBackend (message_end), ClaudeBackend (assistant deduped by message.id + result delta), and CodexBackend (turn.completed) report available token/USD usage to observer.onUsage(), omitting costUsd cleanly when absent; wired into AbuseGate via SlackAgent and verified in test/pi-backend.test.ts, test/claude-backend.test.ts, and test/codex-backend.test.ts (commit 8cc499b).
+- [x] Unit tests in agent, abuse-gate, claude-backend, and codex-backend pass alongside task check and task test.
+      Evidence: Focused tests in agent, abuse-gate, claude-backend, codex-backend, and pi-backend (90/90 pass), task check (tsc, prettier, config-documents), task check:staged, and full task test (496/496 pass across 34 files) all passed on commit 8cc499b.
