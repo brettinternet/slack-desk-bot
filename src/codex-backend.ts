@@ -1,44 +1,22 @@
-import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, realpathSync } from "node:fs";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { prepareTextPrompt } from "./agent-prompt.ts";
-import { runSandboxedJsonl, terminateProcessTree } from "./cli-process.ts";
-import { ConversationStore } from "./conversation-store.ts";
-import { resolveBackendServiceDir, seatbeltProfile, writeVerifiedPolicyFile } from "./seatbelt.ts";
-import type {
-  AgentAttachment,
-  AgentBackend,
-  AgentRequest,
-  AgentRunObserver,
-  ConversationSummary,
-  SessionCommand,
-  TurnUsage,
-} from "./agent.ts";
-
-const SANDBOX_PROFILE = "sandbox.sb";
-const STORE_FILE = "conversations.json";
+import {
+  defaultCliBackendHome,
+  finitePositive,
+  SandboxedCliBackend,
+  type CliBackendOptions,
+  type SandboxedCliBackendSpec,
+} from "./cli-backend.ts";
+import { runSandboxedJsonl } from "./cli-process.ts";
+import { seatbeltProfile, writeVerifiedPolicyFile } from "./seatbelt.ts";
+import type { AgentAttachment, AgentRequest, AgentRunObserver, TurnUsage } from "./agent.ts";
 
 interface StoredConversation {
   threadId: string;
   lastActiveAt: number;
 }
 
-interface ActiveRun {
-  process: ChildProcessWithoutNullStreams;
-}
-
-export interface CodexBackendOptions {
-  executable?: string;
-  home?: string;
-  serviceDir?: string;
-  instructions?: string;
-  now?: () => number;
-  spawnProcess?: typeof spawn;
-  platform?: NodeJS.Platform;
-  systemPromptSupported?: boolean;
-}
+export type CodexBackendOptions = CliBackendOptions;
 
 export class CodexCapabilityError extends Error {}
 export class CodexOutputError extends Error {}
@@ -71,8 +49,7 @@ export function prepareCodexPrompt(
 }
 
 export function defaultCodexHome(workspace: string): string {
-  const key = createHash("sha256").update(workspace).digest("hex").slice(0, 16);
-  return join(homedir(), "Library", "Application Support", "SlackDeskBot", "codex", key);
+  return defaultCliBackendHome("codex", workspace);
 }
 
 export function codexProcessEnvironment(home: string): NodeJS.ProcessEnv {
@@ -94,32 +71,8 @@ export function codexProcessEnvironment(home: string): NodeJS.ProcessEnv {
   };
 }
 
-function findCodexExecutable(configured?: string): string {
-  const executable =
-    configured ?? execFileSync("/usr/bin/which", ["codex"], { encoding: "utf8" }).trim();
-  if (!executable) throw new Error("Codex CLI is not installed or is not on PATH");
-  return realpathSync(executable);
-}
-
 export function codexSupportsSystemPrompt(help: string): boolean {
   return help.includes("--config") || help.includes("-c, ");
-}
-
-function detectCodexSystemPromptSupport(executable: string, home: string): boolean {
-  try {
-    const help = execFileSync(executable, ["exec", "--help"], {
-      encoding: "utf8",
-      env: codexProcessEnvironment(home),
-      timeout: 10_000,
-    });
-    return codexSupportsSystemPrompt(help);
-  } catch {
-    return false;
-  }
-}
-
-function finitePositive(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
 function extractCodexUsage(event: Record<string, unknown>): TurnUsage | undefined {
@@ -144,74 +97,33 @@ function extractCodexUsage(event: Record<string, unknown>): TurnUsage | undefine
   };
 }
 
-export class CodexBackend implements AgentBackend {
-  private readonly executable: string;
-  private readonly home: string;
-  private readonly serviceDir: string;
-  private readonly store: ConversationStore<StoredConversation>;
-  private readonly sandboxPath: string;
-  private readonly mappings = new Map<string, StoredConversation>();
-  private readonly active = new Map<string, ActiveRun>();
-  private readonly now: () => number;
-  private readonly spawnProcess: typeof spawn;
-  private readonly systemPromptSupported: boolean;
-  private disposed = false;
+const CODEX_SPEC: SandboxedCliBackendSpec<StoredConversation> = {
+  component: "codex",
+  command: "codex",
+  cliLabel: "Codex CLI",
+  backendLabel: "Codex CLI",
+  historyLabel: "Codex",
+  sessionNoun: "thread",
+  disposedLabel: "Codex",
+  activeRequestLabel: "Codex",
+  exitLabel: "Codex",
+  unsupportedPlatformMessage: "The Codex backend currently requires macOS Seatbelt sandboxing",
+  helpArgs: ["exec", "--help"],
+  env: codexProcessEnvironment,
+  supportsSystemPrompt: codexSupportsSystemPrompt,
+  isValidStored: (mapping) =>
+    typeof mapping.threadId === "string" && Number.isFinite(mapping.lastActiveAt),
+  sessionIdOf: (mapping) => mapping.threadId,
+};
 
-  constructor(
-    private readonly workspace: string,
-    private readonly options: CodexBackendOptions = {},
-  ) {
-    if ((options.platform ?? process.platform) !== "darwin") {
-      throw new Error("The Codex backend currently requires macOS Seatbelt sandboxing");
-    }
-    this.executable = findCodexExecutable(options.executable);
-    this.home = resolve(options.home ?? defaultCodexHome(workspace));
-    this.serviceDir = resolveBackendServiceDir(this.home, workspace, options.serviceDir);
-    this.store = new ConversationStore<StoredConversation>(
-      join(this.serviceDir, STORE_FILE),
-      (mapping) => typeof mapping.threadId === "string" && Number.isFinite(mapping.lastActiveAt),
-      undefined,
-      { component: "codex" },
-    );
-    this.sandboxPath = join(this.serviceDir, SANDBOX_PROFILE);
-    this.now = options.now ?? Date.now;
-    this.spawnProcess = options.spawnProcess ?? spawn;
-    mkdirSync(this.home, { recursive: true, mode: 0o700 });
-    chmodSync(this.home, 0o700);
-    mkdirSync(this.serviceDir, { recursive: true, mode: 0o700 });
-    chmodSync(this.serviceDir, 0o700);
-    this.systemPromptSupported =
-      options.systemPromptSupported ??
-      (!options.instructions || detectCodexSystemPromptSupport(this.executable, this.home));
+export class CodexBackend extends SandboxedCliBackend<StoredConversation> {
+  constructor(workspace: string, options: CodexBackendOptions = {}) {
+    super(workspace, options, CODEX_SPEC);
     this.preparePolicyFiles();
-    this.loadMappings();
-  }
-
-  hasConversation(conversationId: string): Promise<boolean> {
-    return Promise.resolve(this.mappings.has(conversationId));
-  }
-
-  listConversations(): Promise<ConversationSummary[]> {
-    return Promise.resolve(
-      [...this.mappings.entries()]
-        .map(([conversationId, mapping]) => ({
-          conversationId,
-          sessionId: mapping.threadId,
-          state: this.active.has(conversationId) ? ("running" as const) : ("inactive" as const),
-          lastActiveAt: mapping.lastActiveAt,
-        }))
-        .sort((left, right) => right.lastActiveAt - left.lastActiveAt),
-    );
   }
 
   async run(request: AgentRequest, observer?: AgentRunObserver): Promise<string> {
-    if (this.disposed) throw new Error("Codex backend is disposed");
-    if (this.active.has(request.conversationId)) {
-      throw new Error("A Codex request is already active for this conversation");
-    }
-    request.signal?.throwIfAborted();
-
-    const existing = this.mappings.get(request.conversationId);
+    const existing = this.assertCanRun(request);
     const prompt = prepareCodexPrompt(
       request.prompt,
       request.attachments,
@@ -231,8 +143,8 @@ export class CodexBackend implements AgentBackend {
     const codexArguments = existing
       ? ["exec", "resume", ...common, "-c", 'sandbox_mode="read-only"', existing.threadId, "-"]
       : ["exec", ...common, "--sandbox", "read-only", "-"];
-    mkdirSync(join(this.home, "tmp"), { recursive: true, mode: 0o700 });
-    this.preparePolicyFiles();
+    this.prepareRunEnvironment();
+
     let threadId = existing?.threadId;
     let finalResponse = "";
     // Codex reports recoverable problems (for example an ignored malformed
@@ -342,15 +254,7 @@ export class CodexBackend implements AgentBackend {
           }
         },
       });
-      if (exit.stdinFailure) {
-        throw new CodexOutputError(`Codex did not accept the prompt: ${exit.stdinFailure.message}`);
-      }
-      if (exit.code !== 0) {
-        throw new CodexOutputError(
-          `Codex exited unsuccessfully${exit.code == null ? "" : ` (code ${exit.code})`}` +
-            (exit.stderrTail ? `: ${exit.stderrTail}` : ""),
-        );
-      }
+      this.assertCleanExit(exit, (message) => new CodexOutputError(message));
       if (turnError) throw new CodexProviderError();
       if (!threadId) throw new CodexOutputError("Codex did not report a thread ID");
       if (!finalResponse) {
@@ -365,55 +269,10 @@ export class CodexBackend implements AgentBackend {
     }
   }
 
-  sessionCommand(conversationId: string, command: SessionCommand): Promise<string> {
-    if (command === "reset") {
-      if (this.active.has(conversationId)) {
-        return Promise.resolve("Cannot reset while a request is running. Cancel it first.");
-      }
-      const previous = this.mappings.get(conversationId);
-      if (!previous) return Promise.resolve("No session exists for this conversation.");
-      this.mappings.delete(conversationId);
-      this.saveMappings();
-      return Promise.resolve(
-        `Session reset. Previous Codex history was retained; previous thread: ${previous.threadId.slice(0, 8)}.`,
-      );
-    }
-    const mapping = this.mappings.get(conversationId);
-    if (!mapping) return Promise.resolve("No session exists for this conversation.");
-    return Promise.resolve(
-      [
-        `Session: ${mapping.threadId.slice(0, 8)}`,
-        `State: ${this.active.has(conversationId) ? "running" : "inactive"}`,
-        "Backend: Codex CLI",
-        "Mode: read-only",
-        `Last active: ${new Date(mapping.lastActiveAt).toISOString()}`,
-        "Persisted: yes",
-      ].join("\n"),
-    );
-  }
-
-  dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
-    for (const { process } of this.active.values()) {
-      terminateProcessTree(process);
-    }
-  }
-
-  private preparePolicyFiles(): void {
+  protected preparePolicyFiles(): void {
     writeVerifiedPolicyFile(
       this.sandboxPath,
       codexSandboxProfile(this.workspace, this.home, this.executable),
     );
-  }
-
-  private loadMappings(): void {
-    for (const [conversationId, mapping] of this.store.load()) {
-      this.mappings.set(conversationId, mapping);
-    }
-  }
-
-  private saveMappings(): void {
-    this.store.save(this.mappings);
   }
 }

@@ -19,6 +19,7 @@ import type {
   CredentialStore,
 } from "@earendil-works/pi-ai";
 import { WebClient } from "@slack/web-api";
+import { z } from "zod";
 import { BACKENDS } from "./backend-table.ts";
 import { checkGithubReadiness } from "./github-client.ts";
 import {
@@ -231,34 +232,18 @@ export async function isPortAvailable(port: number, host = "127.0.0.1"): Promise
   });
 }
 
-function isHealthSnapshotStatus(value: unknown): value is ReadinessStatus {
-  return value === "ready" || value === "degraded" || value === "unhealthy";
-}
+const healthSnapshotSchema = z.object({
+  status: z.enum(["ready", "degraded", "unhealthy"]),
+  started_at: z.string(),
+  uptime_ms: z.number(),
+  slack: z.object({ connection: z.string() }),
+  backend: z.object({ available: z.boolean() }),
+  queue: z.object({ active: z.number() }),
+});
 
 function parseHealthSnapshotStatus(body: unknown): ReadinessStatus | undefined {
-  if (typeof body !== "object" || body === null) return undefined;
-  const snapshot = body as Record<string, unknown>;
-  if (!isHealthSnapshotStatus(snapshot.status)) return undefined;
-  if (typeof snapshot.started_at !== "string" || typeof snapshot.uptime_ms !== "number") {
-    return undefined;
-  }
-  const slack = snapshot.slack as Record<string, unknown> | null | undefined;
-  const backend = snapshot.backend as Record<string, unknown> | null | undefined;
-  const queue = snapshot.queue as Record<string, unknown> | null | undefined;
-  if (
-    typeof slack !== "object" ||
-    slack === null ||
-    typeof slack.connection !== "string" ||
-    typeof backend !== "object" ||
-    backend === null ||
-    typeof backend.available !== "boolean" ||
-    typeof queue !== "object" ||
-    queue === null ||
-    typeof queue.active !== "number"
-  ) {
-    return undefined;
-  }
-  return snapshot.status;
+  const parsed = healthSnapshotSchema.safeParse(body);
+  return parsed.success ? parsed.data.status : undefined;
 }
 
 function healthProbeHost(host: string): string {
@@ -374,6 +359,25 @@ interface CliReadinessDependencies {
   platform?: NodeJS.Platform;
 }
 
+interface CliReadinessSpec {
+  command: string;
+  cliLabel: string;
+  unsupportedPlatformMessage: string;
+  readOnlyOnlyMessage?: string;
+  home(config: Config): string;
+  executable(config: Config): string | undefined;
+  executableEnvVar: string;
+  env(home: string): NodeJS.ProcessEnv;
+  helpArgs: readonly string[];
+  supportsSystemPrompt(help: string): boolean;
+  authArgs: readonly string[];
+  missingAuthMessage(home: string): string;
+  sandboxProfile(config: Config, home: string, executable: string): string;
+  confinementErrorMessage: string;
+  readyMessage(config: Config): string;
+  systemPromptFallbackMessage: string;
+}
+
 /**
  * `sandbox-exec -p` truncates long profiles, so readiness checks the same way
  * the backends run: from a verified profile file in the service-owned directory.
@@ -384,53 +388,56 @@ function writeProfile(home: string, profile: string): string {
   return path;
 }
 
-export async function checkCodexReadiness(
+async function checkCliReadiness(
+  spec: CliReadinessSpec,
   config: Config,
   dependencies: CliReadinessDependencies = {},
 ): Promise<string> {
   const run = dependencies.executeFile ?? executeFile;
   if ((dependencies.platform ?? process.platform) !== "darwin") {
-    throw new Error("Codex requires macOS Seatbelt sandboxing; this platform is unsupported");
+    throw new Error(spec.unsupportedPlatformMessage);
   }
-  if (config.agentMode !== "read-only") {
-    throw new Error("Codex currently supports read-only mode only");
+  if (spec.readOnlyOnlyMessage && config.agentMode !== "read-only") {
+    throw new Error(spec.readOnlyOnlyMessage);
   }
-  const home = config.codexHome ?? defaultCodexHome(config.workspace);
+  const home = spec.home(config);
   await mkdir(join(home, "tmp"), { recursive: true, mode: 0o700 });
-  const environment = codexProcessEnvironment(home);
-  let executable = config.codexExecutable;
+  const environment = spec.env(home);
+  let executable = spec.executable(config);
   if (!executable) {
     try {
-      executable = (await run("/usr/bin/which", ["codex"], { env: environment })).stdout.trim();
+      executable = (
+        await run("/usr/bin/which", [spec.command], { env: environment })
+      ).stdout.trim();
     } catch {
-      throw new Error("Codex CLI is not installed or is not on PATH");
+      throw new Error(`${spec.cliLabel} is not installed or is not on PATH`);
     }
   }
   try {
     executable = realpathSync(executable);
     await run(executable, ["--version"], { timeout: 10_000, env: environment });
   } catch {
-    throw new Error("Codex CLI could not be executed; verify SLACK_CODEX_EXECUTABLE");
+    throw new Error(`${spec.cliLabel} could not be executed; verify ${spec.executableEnvVar}`);
   }
   let systemPromptSupported = true;
   if (config.instructions) {
     try {
-      const help = await run(executable, ["exec", "--help"], {
+      const help = await run(executable, spec.helpArgs, {
         timeout: 10_000,
         env: environment,
       });
-      systemPromptSupported = codexSupportsSystemPrompt(help.stdout);
+      systemPromptSupported = spec.supportsSystemPrompt(help.stdout);
     } catch {
       systemPromptSupported = false;
     }
   }
   try {
-    await run(executable, ["login", "status"], { timeout: 10_000, env: environment });
+    await run(executable, spec.authArgs, { timeout: 10_000, env: environment });
   } catch {
-    throw new Error(`Codex authentication is missing; run \`CODEX_HOME=${home} codex login\``);
+    throw new Error(spec.missingAuthMessage(home));
   }
   try {
-    const profile = codexSandboxProfile(config.workspace, home, executable);
+    const profile = spec.sandboxProfile(config, home, executable);
     await run(
       "/usr/bin/sandbox-exec",
       ["-f", writeProfile(home, profile), executable, "--version"],
@@ -441,77 +448,73 @@ export async function checkCodexReadiness(
       },
     );
   } catch {
-    throw new Error("Codex process confinement is unavailable; macOS Seatbelt must be enabled");
+    throw new Error(spec.confinementErrorMessage);
   }
   return (
-    "Codex CLI authentication and read-only process confinement are available" +
-    (systemPromptSupported
-      ? ""
-      : "; this CLI lacks developer instruction support, so instructions will be prefixed to prompts")
+    spec.readyMessage(config) + (systemPromptSupported ? "" : spec.systemPromptFallbackMessage)
   );
 }
 
-export async function checkClaudeReadiness(
+const CODEX_READINESS: CliReadinessSpec = {
+  command: "codex",
+  cliLabel: "Codex CLI",
+  unsupportedPlatformMessage:
+    "Codex requires macOS Seatbelt sandboxing; this platform is unsupported",
+  readOnlyOnlyMessage: "Codex currently supports read-only mode only",
+  home: (config) => config.codexHome ?? defaultCodexHome(config.workspace),
+  executable: (config) => config.codexExecutable,
+  executableEnvVar: "SLACK_CODEX_EXECUTABLE",
+  env: codexProcessEnvironment,
+  helpArgs: ["exec", "--help"],
+  supportsSystemPrompt: codexSupportsSystemPrompt,
+  authArgs: ["login", "status"],
+  missingAuthMessage: (home) =>
+    `Codex authentication is missing; run \`CODEX_HOME=${home} codex login\``,
+  sandboxProfile: (config, home, executable) =>
+    codexSandboxProfile(config.workspace, home, executable),
+  confinementErrorMessage:
+    "Codex process confinement is unavailable; macOS Seatbelt must be enabled",
+  readyMessage: () => "Codex CLI authentication and read-only process confinement are available",
+  systemPromptFallbackMessage:
+    "; this CLI lacks developer instruction support, so instructions will be prefixed to prompts",
+};
+
+const CLAUDE_READINESS: CliReadinessSpec = {
+  command: "claude",
+  cliLabel: "Claude Code CLI",
+  unsupportedPlatformMessage:
+    "Claude Code requires macOS Seatbelt sandboxing; this platform is unsupported",
+  home: (config) => config.claudeHome ?? defaultClaudeHome(config.workspace),
+  executable: (config) => config.claudeExecutable,
+  executableEnvVar: "SLACK_CLAUDE_EXECUTABLE",
+  env: claudeProcessEnvironment,
+  helpArgs: ["--help"],
+  supportsSystemPrompt: claudeSupportsSystemPrompt,
+  authArgs: ["auth", "status"],
+  missingAuthMessage: (home) =>
+    `Claude Code authentication is missing; run \`CLAUDE_CONFIG_DIR=${home} claude auth login\``,
+  sandboxProfile: (config, home, executable) =>
+    claudeSandboxProfile(config.workspace, home, executable, config.agentMode),
+  confinementErrorMessage:
+    "Claude process confinement is unavailable; macOS Seatbelt must be enabled",
+  readyMessage: (config) =>
+    `Claude Code authentication and ${config.agentMode} process confinement are available`,
+  systemPromptFallbackMessage:
+    "; this CLI lacks --append-system-prompt, so instructions will be prefixed to prompts",
+};
+
+export function checkCodexReadiness(
   config: Config,
   dependencies: CliReadinessDependencies = {},
 ): Promise<string> {
-  const run = dependencies.executeFile ?? executeFile;
-  if ((dependencies.platform ?? process.platform) !== "darwin") {
-    throw new Error("Claude Code requires macOS Seatbelt sandboxing; this platform is unsupported");
-  }
-  const home = config.claudeHome ?? defaultClaudeHome(config.workspace);
-  await mkdir(join(home, "tmp"), { recursive: true, mode: 0o700 });
-  const environment = claudeProcessEnvironment(home);
-  let executable = config.claudeExecutable;
-  if (!executable) {
-    try {
-      executable = (await run("/usr/bin/which", ["claude"], { env: environment })).stdout.trim();
-    } catch {
-      throw new Error("Claude Code CLI is not installed or is not on PATH");
-    }
-  }
-  try {
-    executable = realpathSync(executable);
-    await run(executable, ["--version"], { timeout: 10_000, env: environment });
-  } catch {
-    throw new Error("Claude Code CLI could not be executed; verify SLACK_CLAUDE_EXECUTABLE");
-  }
-  let systemPromptSupported = true;
-  if (config.instructions) {
-    try {
-      const help = await run(executable, ["--help"], { timeout: 10_000, env: environment });
-      systemPromptSupported = claudeSupportsSystemPrompt(help.stdout);
-    } catch {
-      systemPromptSupported = false;
-    }
-  }
-  try {
-    await run(executable, ["auth", "status"], { timeout: 10_000, env: environment });
-  } catch {
-    throw new Error(
-      `Claude Code authentication is missing; run \`CLAUDE_CONFIG_DIR=${home} claude auth login\``,
-    );
-  }
-  try {
-    const profile = claudeSandboxProfile(config.workspace, home, executable, config.agentMode);
-    await run(
-      "/usr/bin/sandbox-exec",
-      ["-f", writeProfile(home, profile), executable, "--version"],
-      {
-        timeout: 20_000,
-        cwd: config.workspace,
-        env: environment,
-      },
-    );
-  } catch {
-    throw new Error("Claude process confinement is unavailable; macOS Seatbelt must be enabled");
-  }
-  return (
-    `Claude Code authentication and ${config.agentMode} process confinement are available` +
-    (systemPromptSupported
-      ? ""
-      : "; this CLI lacks --append-system-prompt, so instructions will be prefixed to prompts")
-  );
+  return checkCliReadiness(CODEX_READINESS, config, dependencies);
+}
+
+export function checkClaudeReadiness(
+  config: Config,
+  dependencies: CliReadinessDependencies = {},
+): Promise<string> {
+  return checkCliReadiness(CLAUDE_READINESS, config, dependencies);
 }
 
 export async function checkPiReadiness(workspace: string): Promise<string> {

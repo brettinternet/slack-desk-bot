@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { z } from "zod";
 import type { TurnBudget, TurnBudgetReason, TurnUsage } from "./agent.ts";
 import { JsonStateStore } from "./json-file.ts";
 import { type LogWriter, writeStructuredLog } from "./log.ts";
@@ -92,6 +93,25 @@ interface UsageSample {
   costUsd: number;
 }
 
+const storedAbuseStateSchema = z.object({
+  version: z.literal(1),
+  blocks: z.array(
+    z.object({
+      userId: z.string(),
+      kind: z.enum(["block", "cooldown"]),
+      createdAt: z.number(),
+      until: z.number().optional(),
+    }),
+  ),
+  grants: z.array(
+    z.object({
+      userId: z.string(),
+      createdAt: z.number(),
+      until: z.number(),
+    }),
+  ),
+});
+
 interface StoredAbuseState {
   version: 1;
   blocks: UserBlock[];
@@ -141,29 +161,11 @@ export class AbuseGate {
           onCorrupt: "throw",
           onReadError: (path) => new Error(`Abuse state is unreadable; repair or remove ${path}`),
           parse: (raw) => {
-            const path = options.statePath!;
-            const stored = raw as StoredAbuseState | null;
-            if (
-              !stored ||
-              typeof stored !== "object" ||
-              stored.version !== 1 ||
-              !Array.isArray(stored.blocks) ||
-              !Array.isArray(stored.grants)
-            )
-              throw new Error(`Abuse state is invalid; repair or remove ${path}`);
-            for (const block of stored.blocks) {
-              if (
-                typeof block?.userId !== "string" ||
-                (block.kind !== "block" && block.kind !== "cooldown") ||
-                (block.until !== undefined && !Number.isFinite(block.until))
-              )
-                throw new Error(`Abuse state is invalid; repair or remove ${path}`);
+            const parsed = storedAbuseStateSchema.safeParse(raw);
+            if (!parsed.success) {
+              throw new Error(`Abuse state is invalid; repair or remove ${options.statePath!}`);
             }
-            for (const grant of stored.grants) {
-              if (typeof grant?.userId !== "string" || !Number.isFinite(grant.until))
-                throw new Error(`Abuse state is invalid; repair or remove ${path}`);
-            }
-            return stored;
+            return parsed.data;
           },
         })
       : undefined;

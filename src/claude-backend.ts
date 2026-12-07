@@ -1,46 +1,28 @@
-import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, realpathSync } from "node:fs";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { randomUUID } from "node:crypto";
+import { join } from "node:path";
 import { prepareTextPrompt } from "./agent-prompt.ts";
-import { runSandboxedJsonl, terminateProcessTree } from "./cli-process.ts";
-import { ConversationStore } from "./conversation-store.ts";
-import { resolveBackendServiceDir, seatbeltProfile, writeVerifiedPolicyFile } from "./seatbelt.ts";
+import {
+  defaultCliBackendHome,
+  finitePositive,
+  SandboxedCliBackend,
+  type CliBackendOptions,
+  type SandboxedCliBackendSpec,
+} from "./cli-backend.ts";
+import { runSandboxedJsonl } from "./cli-process.ts";
+import { seatbeltProfile, writeVerifiedPolicyFile } from "./seatbelt.ts";
 import { claudeSensitiveReadPermissions } from "./sensitive-paths.ts";
-import type {
-  AgentAttachment,
-  AgentBackend,
-  AgentRequest,
-  AgentRunObserver,
-  ConversationSummary,
-  SessionCommand,
-  ToolUseKind,
-} from "./agent.ts";
+import type { AgentAttachment, AgentRequest, AgentRunObserver, ToolUseKind } from "./agent.ts";
 import type { AgentMode } from "./config.ts";
 
-const STORE_FILE = "conversations.json";
 const SETTINGS_FILE = "settings.json";
-const SANDBOX_PROFILE = "sandbox.sb";
 
 interface StoredConversation {
   sessionId: string;
   lastActiveAt: number;
 }
-interface ActiveRun {
-  process: ChildProcessWithoutNullStreams;
-}
 
-export interface ClaudeBackendOptions {
-  executable?: string;
-  home?: string;
-  serviceDir?: string;
-  instructions?: string;
+export interface ClaudeBackendOptions extends CliBackendOptions {
   mode?: AgentMode;
-  now?: () => number;
-  spawnProcess?: typeof spawn;
-  platform?: NodeJS.Platform;
-  systemPromptSupported?: boolean;
 }
 
 export class ClaudeCapabilityError extends Error {}
@@ -94,8 +76,7 @@ export function prepareClaudePrompt(
 }
 
 export function defaultClaudeHome(workspace: string): string {
-  const key = createHash("sha256").update(workspace).digest("hex").slice(0, 16);
-  return join(homedir(), "Library", "Application Support", "SlackDeskBot", "claude", key);
+  return defaultCliBackendHome("claude", workspace);
 }
 
 export function claudeProcessEnvironment(home: string): NodeJS.ProcessEnv {
@@ -109,32 +90,8 @@ export function claudeProcessEnvironment(home: string): NodeJS.ProcessEnv {
   };
 }
 
-function findClaudeExecutable(configured?: string): string {
-  const executable =
-    configured ?? execFileSync("/usr/bin/which", ["claude"], { encoding: "utf8" }).trim();
-  if (!executable) throw new Error("Claude Code CLI is not installed or is not on PATH");
-  return realpathSync(executable);
-}
-
 export function claudeSupportsSystemPrompt(help: string): boolean {
   return help.includes("--append-system-prompt");
-}
-
-function detectClaudeSystemPromptSupport(executable: string, home: string): boolean {
-  try {
-    const help = execFileSync(executable, ["--help"], {
-      encoding: "utf8",
-      env: claudeProcessEnvironment(home),
-      timeout: 10_000,
-    });
-    return claudeSupportsSystemPrompt(help);
-  } catch {
-    return false;
-  }
-}
-
-function finitePositive(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
 function extractClaudeTokens(usage: unknown): number | undefined {
@@ -181,75 +138,37 @@ function claudeSettings(mode: AgentMode): string {
   )}\n`;
 }
 
-export class ClaudeBackend implements AgentBackend {
-  private readonly executable: string;
-  private readonly home: string;
-  private readonly serviceDir: string;
-  private readonly mode: AgentMode;
-  private readonly store: ConversationStore<StoredConversation>;
-  private readonly sandboxPath: string;
+const CLAUDE_SPEC: SandboxedCliBackendSpec<StoredConversation> = {
+  component: "claude",
+  command: "claude",
+  cliLabel: "Claude Code CLI",
+  backendLabel: "Claude Code CLI",
+  historyLabel: "Claude",
+  sessionNoun: "session",
+  disposedLabel: "Claude",
+  activeRequestLabel: "Claude",
+  exitLabel: "Claude Code",
+  unsupportedPlatformMessage:
+    "The Claude Code backend currently requires macOS Seatbelt sandboxing",
+  helpArgs: ["--help"],
+  env: claudeProcessEnvironment,
+  supportsSystemPrompt: claudeSupportsSystemPrompt,
+  isValidStored: (mapping) =>
+    typeof mapping.sessionId === "string" && Number.isFinite(mapping.lastActiveAt),
+  sessionIdOf: (mapping) => mapping.sessionId,
+};
+
+export class ClaudeBackend extends SandboxedCliBackend<StoredConversation> {
   private readonly settingsPath: string;
-  private readonly mappings = new Map<string, StoredConversation>();
-  private readonly active = new Map<string, ActiveRun>();
-  private readonly now: () => number;
-  private readonly spawnProcess: typeof spawn;
-  private readonly systemPromptSupported: boolean;
-  private disposed = false;
 
-  constructor(
-    private readonly workspace: string,
-    private readonly options: ClaudeBackendOptions = {},
-  ) {
-    if ((options.platform ?? process.platform) !== "darwin") {
-      throw new Error("The Claude Code backend currently requires macOS Seatbelt sandboxing");
-    }
-    this.executable = findClaudeExecutable(options.executable);
-    this.home = resolve(options.home ?? defaultClaudeHome(workspace));
-    this.serviceDir = resolveBackendServiceDir(this.home, workspace, options.serviceDir);
-    this.mode = options.mode ?? "read-only";
-    this.store = new ConversationStore<StoredConversation>(
-      join(this.serviceDir, STORE_FILE),
-      (mapping) => typeof mapping.sessionId === "string" && Number.isFinite(mapping.lastActiveAt),
-      undefined,
-      { component: "claude" },
-    );
-    this.sandboxPath = join(this.serviceDir, SANDBOX_PROFILE);
+  constructor(workspace: string, options: ClaudeBackendOptions = {}) {
+    super(workspace, options, CLAUDE_SPEC, options.mode ?? "read-only");
     this.settingsPath = join(this.serviceDir, SETTINGS_FILE);
-    this.now = options.now ?? Date.now;
-    this.spawnProcess = options.spawnProcess ?? spawn;
-    mkdirSync(this.home, { recursive: true, mode: 0o700 });
-    chmodSync(this.home, 0o700);
-    mkdirSync(this.serviceDir, { recursive: true, mode: 0o700 });
-    chmodSync(this.serviceDir, 0o700);
-    this.systemPromptSupported =
-      options.systemPromptSupported ??
-      (!options.instructions || detectClaudeSystemPromptSupport(this.executable, this.home));
     this.preparePolicyFiles();
-    this.loadMappings();
-  }
-
-  hasConversation(conversationId: string): Promise<boolean> {
-    return Promise.resolve(this.mappings.has(conversationId));
-  }
-  listConversations(): Promise<ConversationSummary[]> {
-    return Promise.resolve(
-      [...this.mappings.entries()]
-        .map(([conversationId, mapping]) => ({
-          conversationId,
-          sessionId: mapping.sessionId,
-          state: this.active.has(conversationId) ? ("running" as const) : ("inactive" as const),
-          lastActiveAt: mapping.lastActiveAt,
-        }))
-        .sort((a, b) => b.lastActiveAt - a.lastActiveAt),
-    );
   }
 
   async run(request: AgentRequest, observer?: AgentRunObserver): Promise<string> {
-    if (this.disposed) throw new Error("Claude backend is disposed");
-    if (this.active.has(request.conversationId))
-      throw new Error("A Claude request is already active for this conversation");
-    request.signal?.throwIfAborted();
-    const existing = this.mappings.get(request.conversationId);
+    const existing = this.assertCanRun(request);
     const prompt = prepareClaudePrompt(
       request.prompt,
       request.attachments,
@@ -276,8 +195,8 @@ export class ClaudeBackend implements AgentBackend {
         : []),
       ...(existing ? ["--resume", existing.sessionId] : ["--session-id", generatedSessionId]),
     ];
-    mkdirSync(join(this.home, "tmp"), { recursive: true, mode: 0o700 });
-    this.preparePolicyFiles();
+    this.prepareRunEnvironment();
+
     let sessionId: string | undefined = existing?.sessionId;
     let finalResponse = "";
     let providerError = false;
@@ -372,15 +291,7 @@ export class ClaudeBackend implements AgentBackend {
           }
         },
       });
-      if (exit.stdinFailure)
-        throw new ClaudeOutputError(
-          `Claude Code did not accept the prompt: ${exit.stdinFailure.message}`,
-        );
-      if (exit.code !== 0)
-        throw new ClaudeOutputError(
-          `Claude Code exited unsuccessfully${exit.code == null ? "" : ` (code ${exit.code})`}` +
-            (exit.stderrTail ? `: ${exit.stderrTail}` : ""),
-        );
+      this.assertCleanExit(exit, (message) => new ClaudeOutputError(message));
       if (providerError) throw new ClaudeProviderError();
       if (!sessionId) throw new ClaudeOutputError("Claude Code did not report a session ID");
       if (!finalResponse)
@@ -393,41 +304,7 @@ export class ClaudeBackend implements AgentBackend {
     }
   }
 
-  sessionCommand(conversationId: string, command: SessionCommand): Promise<string> {
-    if (command === "reset") {
-      if (this.active.has(conversationId))
-        return Promise.resolve("Cannot reset while a request is running. Cancel it first.");
-      const previous = this.mappings.get(conversationId);
-      if (!previous) return Promise.resolve("No session exists for this conversation.");
-      this.mappings.delete(conversationId);
-      this.saveMappings();
-      return Promise.resolve(
-        `Session reset. Previous Claude history was retained; previous session: ${previous.sessionId.slice(0, 8)}.`,
-      );
-    }
-    const mapping = this.mappings.get(conversationId);
-    if (!mapping) return Promise.resolve("No session exists for this conversation.");
-    return Promise.resolve(
-      [
-        `Session: ${mapping.sessionId.slice(0, 8)}`,
-        `State: ${this.active.has(conversationId) ? "running" : "inactive"}`,
-        "Backend: Claude Code CLI",
-        `Mode: ${this.mode}`,
-        `Last active: ${new Date(mapping.lastActiveAt).toISOString()}`,
-        "Persisted: yes",
-      ].join("\n"),
-    );
-  }
-
-  dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
-    for (const { process } of this.active.values()) {
-      terminateProcessTree(process);
-    }
-  }
-
-  private preparePolicyFiles(): void {
+  protected preparePolicyFiles(): void {
     writeVerifiedPolicyFile(this.settingsPath, claudeSettings(this.mode));
     writeVerifiedPolicyFile(
       this.sandboxPath,
@@ -439,14 +316,5 @@ export class ClaudeBackend implements AgentBackend {
         this.settingsPath,
       ),
     );
-  }
-
-  private loadMappings(): void {
-    for (const [conversationId, mapping] of this.store.load()) {
-      this.mappings.set(conversationId, mapping);
-    }
-  }
-  private saveMappings(): void {
-    this.store.save(this.mappings);
   }
 }

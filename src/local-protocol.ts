@@ -1,3 +1,4 @@
+import { z } from "zod";
 import type { ConversationEvent } from "./conversation-coordinator.ts";
 
 export const LOCAL_PROTOCOL_VERSION = 1;
@@ -10,30 +11,33 @@ export const MAX_LOCAL_RESPONSE_BYTES = 8 * 1024 * 1024;
  */
 export const LOCAL_OPERATOR_ID = "local-operator";
 
-export type LocalRequestType =
-  | "list"
-  | "attach"
-  | "run"
-  | "status"
-  | "cancel"
-  | "dm"
-  | "channel-leave"
-  | "dm-audit-conversations"
-  | "dm-audit-messages"
-  | "find-people"
-  | "schedule-list"
-  | "schedule-create"
-  | "schedule-update"
-  | "schedule-cancel"
-  | "automation-list"
-  | "automation-pause"
-  | "automation-resume"
-  | "automation-cancel"
-  | "abuse-list"
-  | "abuse-block"
-  | "abuse-unblock"
-  | "abuse-grant"
-  | "abuse-revoke";
+const REQUEST_TYPES = [
+  "list",
+  "attach",
+  "run",
+  "status",
+  "cancel",
+  "dm",
+  "channel-leave",
+  "dm-audit-conversations",
+  "dm-audit-messages",
+  "find-people",
+  "schedule-list",
+  "schedule-create",
+  "schedule-update",
+  "schedule-cancel",
+  "automation-list",
+  "automation-pause",
+  "automation-resume",
+  "automation-cancel",
+  "abuse-list",
+  "abuse-block",
+  "abuse-unblock",
+  "abuse-grant",
+  "abuse-revoke",
+] as const;
+
+export type LocalRequestType = (typeof REQUEST_TYPES)[number];
 
 export interface LocalRequest {
   v: typeof LOCAL_PROTOCOL_VERSION;
@@ -73,50 +77,71 @@ export interface LocalEventMessage {
 
 export type LocalServerMessage = LocalResponse | LocalEventMessage;
 
-const REQUEST_TYPES: readonly string[] = [
-  "list",
-  "attach",
-  "run",
-  "status",
-  "cancel",
-  "dm",
-  "channel-leave",
-  "dm-audit-conversations",
-  "dm-audit-messages",
-  "find-people",
-  "schedule-list",
-  "schedule-create",
-  "schedule-update",
-  "schedule-cancel",
-  "automation-list",
-  "automation-pause",
-  "automation-resume",
-  "automation-cancel",
-  "abuse-list",
-  "abuse-block",
-  "abuse-unblock",
-  "abuse-grant",
-  "abuse-revoke",
-];
+const localRequestEnvelopeSchema = z.object({
+  v: z.literal(LOCAL_PROTOCOL_VERSION),
+  type: z.enum(REQUEST_TYPES),
+  requestId: z.string().min(1),
+});
+
+const localServerMessageSchema = z.discriminatedUnion("type", [
+  z.object({
+    v: z.literal(LOCAL_PROTOCOL_VERSION),
+    type: z.literal("response"),
+    requestId: z.string(),
+    ok: z.boolean(),
+    result: z.unknown().optional(),
+    error: z.string().optional(),
+  }),
+  z.object({
+    v: z.literal(LOCAL_PROTOCOL_VERSION),
+    type: z.literal("event"),
+    event: z.looseObject({}),
+  }),
+]);
+
+const finiteNumericString = z.string().refine((value) => Number.isFinite(Number(value)));
+
+export const localPayloads = {
+  findPeople: z.object({ query: z.string() }),
+  dm: z.object({ userId: z.string(), text: z.string() }),
+  channelLeave: z.object({ channel: z.string().regex(/^[CG][A-Z0-9]+$/) }),
+  dmAuditConversations: z.object({ cursor: z.string().optional() }),
+  dmAuditMessages: z
+    .object({
+      channel: z.string().regex(/^D[A-Z0-9]+$/),
+      userId: z.string().regex(/^[UW][A-Z0-9]+$/),
+      oldest: finiteNumericString,
+      latest: finiteNumericString.optional(),
+      threadTs: z
+        .string()
+        .regex(/^\d+\.\d+$/)
+        .optional(),
+      cursor: z.string().optional(),
+    })
+    .refine((value) => value.cursor === undefined || value.threadTs !== undefined),
+  scheduleRecurrence: z.object({
+    time: z.string(),
+    timezone: z.string(),
+    weekdays: z.array(z.number()).optional(),
+  }),
+  nonEmptyId: z.object({ id: z.string().min(1) }),
+  runPrompt: z.object({ prompt: z.string().refine((value) => value.trim().length > 0) }),
+};
+
+export function parseLocalPayload<T>(
+  schema: z.ZodType<T>,
+  value: unknown,
+  errorMessage: string,
+): T {
+  const parsed = schema.safeParse(value);
+  if (!parsed.success) throw new Error(errorMessage);
+  return parsed.data;
+}
 
 export function isLocalRequest(value: unknown): value is LocalRequest {
-  if (typeof value !== "object" || value === null) return false;
-  const request = value as Record<string, unknown>;
-  return (
-    request.v === LOCAL_PROTOCOL_VERSION &&
-    typeof request.requestId === "string" &&
-    request.requestId.length > 0 &&
-    typeof request.type === "string" &&
-    REQUEST_TYPES.includes(request.type)
-  );
+  return localRequestEnvelopeSchema.safeParse(value).success;
 }
 
 export function isLocalServerMessage(value: unknown): value is LocalServerMessage {
-  if (typeof value !== "object" || value === null) return false;
-  const message = value as Record<string, unknown>;
-  if (message.v !== LOCAL_PROTOCOL_VERSION) return false;
-  if (message.type === "response") {
-    return typeof message.requestId === "string" && typeof message.ok === "boolean";
-  }
-  return message.type === "event" && typeof message.event === "object" && message.event !== null;
+  return localServerMessageSchema.safeParse(value).success;
 }

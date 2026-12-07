@@ -17,6 +17,7 @@ import {
   type InlineExtension,
 } from "@earendil-works/pi-coding-agent";
 import { Type, type TSchema } from "typebox";
+import { z } from "zod";
 
 export function defaultGlobalMcpConfigPath(): string {
   return join(homedir(), ".config", "slack-desk-bot", "mcp.json");
@@ -82,17 +83,28 @@ export interface McpContextDependencies {
   idleTimeoutMs?: number;
 }
 
-function record(value: unknown, label: string): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error(`${label} must be an object`);
-  }
-  return value as Record<string, unknown>;
-}
+const mcpToolPolicySchema = z.strictObject({
+  localName: z.string().regex(TOOL_NAME, "Invalid local MCP tool name").optional(),
+  schemaSha256: z.string().regex(SHA256, "Invalid schemaSha256").optional(),
+});
 
-function rejectUnknown(value: Record<string, unknown>, allowed: readonly string[], label: string) {
-  const unknown = Object.keys(value).filter((key) => !allowed.includes(key));
-  if (unknown.length) throw new Error(`${label} contains unknown setting: ${unknown[0]}`);
-}
+const mcpServerConfigSchema = z.strictObject({
+  transport: z
+    .literal("streamable-http", { error: "supports only streamable-http transport" })
+    .optional(),
+  url: z.string("url must be a string"),
+  tokenFile: z.string("tokenFile must be a string").optional(),
+  allowedTools: z
+    .record(z.string().regex(TOOL_NAME, "Invalid MCP tool name"), mcpToolPolicySchema)
+    .refine((tools) => Object.keys(tools).length > 0, "has no allowed tools"),
+});
+
+const mcpConfigFileSchema = z.strictObject({
+  version: z.literal(1, { error: "MCP configuration version must be 1" }),
+  servers: z
+    .record(z.string().regex(SERVER_NAME, "Invalid MCP server name"), mcpServerConfigSchema)
+    .refine((servers) => Object.keys(servers).length > 0, "MCP configuration has no servers"),
+});
 
 function canonicalJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
@@ -262,51 +274,28 @@ export function loadMcpConfig(
   } catch {
     throw new Error(`MCP configuration is not valid JSON: ${path}`);
   }
-  const root = record(parsed, "MCP configuration");
-  rejectUnknown(root, ["version", "servers"], "MCP configuration");
-  if (root.version !== 1) throw new Error("MCP configuration version must be 1");
-  const serversValue = record(root.servers, "MCP servers");
-  if (!Object.keys(serversValue).length) throw new Error("MCP configuration has no servers");
+  const validated = mcpConfigFileSchema.safeParse(parsed);
+  if (!validated.success) {
+    const issue = validated.error.issues[0];
+    const location = issue?.path.length ? `MCP configuration (${issue.path.join(".")}): ` : "";
+    throw new Error(`${location}${issue?.message ?? "Invalid MCP configuration"}`);
+  }
 
   const servers: Record<string, McpServerConfig> = {};
   const localNames = new Set<string>();
-  for (const [serverName, serverValue] of Object.entries(serversValue)) {
-    if (!SERVER_NAME.test(serverName)) throw new Error(`Invalid MCP server name: ${serverName}`);
-    const server = record(serverValue, `MCP server ${serverName}`);
-    rejectUnknown(
-      server,
-      ["transport", "url", "tokenFile", "allowedTools"],
-      `MCP server ${serverName}`,
-    );
-    if (server.transport !== undefined && server.transport !== "streamable-http") {
-      throw new Error(`MCP server ${serverName} supports only streamable-http transport`);
-    }
-    const policiesValue = record(server.allowedTools, `MCP server ${serverName} allowedTools`);
-    if (!Object.keys(policiesValue).length) {
-      throw new Error(`MCP server ${serverName} has no allowed tools`);
-    }
+  for (const [serverName, server] of Object.entries(validated.data.servers)) {
     const allowedTools: Record<string, McpToolPolicy> = {};
-    for (const [remoteName, policyValue] of Object.entries(policiesValue)) {
-      if (!TOOL_NAME.test(remoteName)) throw new Error(`Invalid MCP tool name: ${remoteName}`);
-      const policy = record(policyValue, `MCP tool ${serverName}/${remoteName}`);
-      rejectUnknown(policy, ["localName", "schemaSha256"], `MCP tool ${serverName}/${remoteName}`);
+    for (const [remoteName, policy] of Object.entries(server.allowedTools)) {
       const localName = policy.localName ?? `mcp_${serverName}_${remoteName}`;
-      if (typeof localName !== "string" || !TOOL_NAME.test(localName)) {
-        throw new Error(`Invalid local MCP tool name: ${String(localName)}`);
+      if (!TOOL_NAME.test(localName)) {
+        throw new Error(`Invalid local MCP tool name: ${localName}`);
       }
       if (localNames.has(localName)) throw new Error(`Duplicate local MCP tool name: ${localName}`);
       localNames.add(localName);
-      const schemaSha256 = policy.schemaSha256;
-      if (
-        schemaSha256 !== undefined &&
-        (typeof schemaSha256 !== "string" || !SHA256.test(schemaSha256))
-      ) {
-        throw new Error(`Invalid schemaSha256 for MCP tool ${serverName}/${remoteName}`);
-      }
-      allowedTools[remoteName] = { localName, ...(schemaSha256 ? { schemaSha256 } : {}) };
-    }
-    if (server.tokenFile !== undefined && typeof server.tokenFile !== "string") {
-      throw new Error(`MCP server ${serverName} tokenFile must be a string`);
+      allowedTools[remoteName] = {
+        localName,
+        ...(policy.schemaSha256 ? { schemaSha256: policy.schemaSha256 } : {}),
+      };
     }
     const tokenFile =
       server.tokenFile === undefined
@@ -430,8 +419,16 @@ interface PooledConnection {
   closing?: boolean;
 }
 
+const mcpToolResultSchema = z.looseObject({});
+
+function parseMcpToolResult(result: unknown): Record<string, unknown> {
+  const parsed = mcpToolResultSchema.safeParse(result);
+  if (!parsed.success) throw new Error("MCP tool result must be an object");
+  return parsed.data;
+}
+
 function normalizedResult(result: unknown): { text: string; isError: boolean } {
-  const value = record(result, "MCP tool result");
+  const value = parseMcpToolResult(result);
   const content = Array.isArray(value.content) ? value.content : [];
   const output: string[] = [];
   for (const rawItem of content) {
@@ -524,9 +521,8 @@ export class McpContextProvider {
     arguments_: Record<string, unknown>,
     signal?: AbortSignal,
   ): Promise<unknown> {
-    const result = record(
+    const result = parseMcpToolResult(
       await this.invoke(serverName, remoteName, arguments_, signal),
-      "MCP tool result",
     );
     if (result.isError === true) throw new Error(normalizedResult(result).text);
     const content = Array.isArray(result.content) ? result.content : [];

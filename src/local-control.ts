@@ -18,8 +18,10 @@ import {
   isLocalRequest,
   LOCAL_OPERATOR_ID,
   LOCAL_PROTOCOL_VERSION,
+  localPayloads,
   MAX_LOCAL_FRAME_BYTES,
   MAX_LOCAL_RESPONSE_BYTES,
+  parseLocalPayload,
   type LocalRequest,
 } from "./local-protocol.ts";
 
@@ -259,52 +261,51 @@ export class LocalControlServer {
     }
     if (request.type === "find-people") {
       if (!this.options.findPeople) throw new Error("People lookup is unavailable");
-      if (typeof request.query !== "string") throw new Error("query is required");
-      return this.options.findPeople(request.query);
+      const { query } = parseLocalPayload(localPayloads.findPeople, request, "query is required");
+      return this.options.findPeople(query);
     }
     if (request.type === "dm") {
       if (!this.options.sendDirectMessage) throw new Error("Direct messages are unavailable");
-      if (typeof request.userId !== "string" || typeof request.text !== "string") {
-        throw new Error("userId and text are required");
-      }
-      return this.options.sendDirectMessage({ userId: request.userId, text: request.text });
+      const { userId, text } = parseLocalPayload(
+        localPayloads.dm,
+        request,
+        "userId and text are required",
+      );
+      return this.options.sendDirectMessage({ userId, text });
     }
     if (request.type === "channel-leave") {
-      if (typeof request.channel !== "string" || !/^[CG][A-Z0-9]+$/.test(request.channel))
-        throw new Error("A public or private channel ID (C/G) is required");
+      const { channel } = parseLocalPayload(
+        localPayloads.channelLeave,
+        request,
+        "A public or private channel ID (C/G) is required",
+      );
       if (!this.options.leaveChannel) throw new Error("Channel leave is unavailable");
-      await this.options.leaveChannel(request.channel);
-      return { channel: request.channel };
+      await this.options.leaveChannel(channel);
+      return { channel };
     }
     if (request.type === "dm-audit-conversations") {
       if (!this.options.listDmAuditConversations) throw new Error("DM audit is unavailable");
-      if (request.cursor !== undefined && typeof request.cursor !== "string")
-        throw new Error("Invalid cursor");
-      return this.options.listDmAuditConversations(request.cursor);
+      const { cursor } = parseLocalPayload(
+        localPayloads.dmAuditConversations,
+        request,
+        "Invalid cursor",
+      );
+      return this.options.listDmAuditConversations(cursor);
     }
     if (request.type === "dm-audit-messages") {
       if (!this.options.auditDmMessages) throw new Error("DM audit is unavailable");
-      if (
-        typeof request.channel !== "string" ||
-        !/^D[A-Z0-9]+$/.test(request.channel) ||
-        typeof request.userId !== "string" ||
-        !/^[UW][A-Z0-9]+$/.test(request.userId) ||
-        typeof request.oldest !== "string" ||
-        !Number.isFinite(Number(request.oldest)) ||
-        (request.latest !== undefined &&
-          (typeof request.latest !== "string" || !Number.isFinite(Number(request.latest)))) ||
-        (request.threadTs !== undefined &&
-          (typeof request.threadTs !== "string" || !/^\d+\.\d+$/.test(request.threadTs))) ||
-        (request.cursor !== undefined && (typeof request.cursor !== "string" || !request.threadTs))
-      )
-        throw new Error("Invalid DM audit query");
+      const query = parseLocalPayload(
+        localPayloads.dmAuditMessages,
+        request,
+        "Invalid DM audit query",
+      );
       return this.options.auditDmMessages({
-        channel: request.channel,
-        recipientId: request.userId,
-        oldest: request.oldest,
-        ...(request.latest ? { latest: request.latest } : {}),
-        ...(request.threadTs ? { threadTs: request.threadTs } : {}),
-        ...(request.cursor ? { cursor: request.cursor } : {}),
+        channel: query.channel,
+        recipientId: query.userId,
+        oldest: query.oldest,
+        ...(query.latest ? { latest: query.latest } : {}),
+        ...(query.threadTs ? { threadTs: query.threadTs } : {}),
+        ...(query.cursor ? { cursor: query.cursor } : {}),
       });
     }
     if (request.type.startsWith("abuse-")) {
@@ -331,23 +332,22 @@ export class LocalControlServer {
         schedules.cancel(request.id, LOCAL_OPERATOR_ID, true);
         return { cancelled: request.id };
       }
-      if (typeof request.userId !== "string" || typeof request.text !== "string")
-        throw new Error("userId and text are required");
-      const input: ScheduleInput = { userId: request.userId, text: request.text };
+      const { userId, text } = parseLocalPayload(
+        localPayloads.dm,
+        request,
+        "userId and text are required",
+      );
+      const input: ScheduleInput = { userId, text };
       if (request.at !== undefined) {
         if (typeof request.at !== "string") throw new Error("at must be a string");
         input.at = request.at;
       }
       if (request.recurrence !== undefined) {
-        if (
-          typeof request.recurrence !== "object" ||
-          request.recurrence === null ||
-          typeof request.recurrence.time !== "string" ||
-          typeof request.recurrence.timezone !== "string" ||
-          (request.recurrence.weekdays !== undefined && !Array.isArray(request.recurrence.weekdays))
-        )
-          throw new Error("Invalid recurrence");
-        input.recurrence = request.recurrence;
+        input.recurrence = parseLocalPayload(
+          localPayloads.scheduleRecurrence,
+          request.recurrence,
+          "Invalid recurrence",
+        );
       }
       if (request.type === "schedule-create") return schedules.create(input, LOCAL_OPERATOR_ID);
       if (typeof request.id !== "string") throw new Error("id is required");
@@ -357,22 +357,20 @@ export class LocalControlServer {
       const automations = this.options.automations;
       if (!automations) throw new Error("Automations are unavailable");
       if (request.type === "automation-list") return automations.list(LOCAL_OPERATOR_ID, true);
-      if (typeof request.id !== "string" || !request.id) throw new Error("id is required");
+      const { id } = parseLocalPayload(localPayloads.nonEmptyId, request, "id is required");
       if (request.type === "automation-pause")
-        return automations.pause(request.id, LOCAL_OPERATOR_ID, true);
+        return automations.pause(id, LOCAL_OPERATOR_ID, true);
       if (request.type === "automation-resume")
-        return automations.resume(request.id, LOCAL_OPERATOR_ID, true);
-      automations.cancel(request.id, LOCAL_OPERATOR_ID, true);
-      return { cancelled: request.id };
+        return automations.resume(id, LOCAL_OPERATOR_ID, true);
+      automations.cancel(id, LOCAL_OPERATOR_ID, true);
+      return { cancelled: id };
     }
     if (!client.conversationId) throw new Error("Attach to a session first");
     if (request.type === "run") {
-      if (typeof request.prompt !== "string" || !request.prompt.trim()) {
-        throw new Error("prompt is required");
-      }
+      const { prompt } = parseLocalPayload(localPayloads.runPrompt, request, "prompt is required");
       return {
         response: boundedProtocolText(
-          await this.options.coordinator.runOperator(client.conversationId, request.prompt),
+          await this.options.coordinator.runOperator(client.conversationId, prompt),
         ),
       };
     }

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { z } from "zod";
 import { JsonStateStore } from "./json-file.ts";
 import { type LogWriter, writeStructuredLog } from "./log.ts";
 
@@ -36,31 +37,27 @@ const LIFETIME_MS = 30 * 86_400_000;
 export const COMPLETED_AUTOMATION_RETENTION_MS = 7 * 86_400_000;
 export const MAX_RETAINED_COMPLETED_AUTOMATIONS = 200;
 
-function validAutomation(value: unknown): value is Automation {
-  if (!value || typeof value !== "object") return false;
-  const a = value as Partial<Automation>;
-  return (
-    typeof a.id === "string" &&
-    typeof a.creatorId === "string" &&
-    typeof a.source?.kind === "string" &&
-    typeof a.source.id === "string" &&
-    typeof a.condition?.field === "string" &&
-    typeof a.condition.equals === "string" &&
-    typeof a.recipientId === "string" &&
-    typeof a.lastValue === "string" &&
-    typeof a.nextAt === "string" &&
-    Number.isFinite(Date.parse(a.nextAt)) &&
-    typeof a.expiresAt === "string" &&
-    Number.isFinite(Date.parse(a.expiresAt)) &&
-    (a.status === "active" || a.status === "paused" || a.status === "completed") &&
-    (a.completedAt === undefined ||
-      (typeof a.completedAt === "string" && Number.isFinite(Date.parse(a.completedAt)))) &&
-    typeof a.failures === "number" &&
-    Number.isInteger(a.failures) &&
-    a.failures >= 0 &&
-    typeof a.errorNotified === "boolean"
-  );
-}
+const isoDateString = z.string().refine((value) => Number.isFinite(Date.parse(value)));
+
+const storedAutomationSchema = z.object({
+  id: z.string(),
+  creatorId: z.string(),
+  source: z.object({ kind: z.string(), id: z.string() }),
+  condition: z.object({ field: z.string(), equals: z.string() }),
+  recipientId: z.string(),
+  lastValue: z.string(),
+  nextAt: isoDateString,
+  expiresAt: isoDateString,
+  status: z.enum(["active", "paused", "completed"]),
+  completedAt: isoDateString.optional(),
+  failures: z.number().int().nonnegative(),
+  errorNotified: z.boolean(),
+});
+
+const storedAutomationStoreSchema = z.object({
+  version: z.literal(1),
+  automations: z.array(storedAutomationSchema),
+});
 
 /** A bounded, deterministic poller. Sources and actions are supplied by trusted service code. */
 export class AutomationService {
@@ -92,15 +89,9 @@ export class AutomationService {
       corruptMessage: "Automation store unreadable; moved aside",
       log: this.log,
       parse: (raw) => {
-        if (
-          !raw ||
-          typeof raw !== "object" ||
-          (raw as { version?: unknown }).version !== 1 ||
-          !Array.isArray((raw as { automations?: unknown }).automations) ||
-          !(raw as { automations: unknown[] }).automations.every(validAutomation)
-        )
-          throw new Error("Invalid automation store");
-        return raw as { version: 1; automations: Automation[] };
+        const parsed = storedAutomationStoreSchema.safeParse(raw);
+        if (!parsed.success) throw new Error("Invalid automation store");
+        return parsed.data;
       },
     });
     const stored = this.store.load();

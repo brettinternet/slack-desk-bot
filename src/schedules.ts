@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { z } from "zod";
 import type { DirectMessage } from "./agent.ts";
 import { MAX_DIRECT_MESSAGE_CHARACTERS } from "./direct-message-tool.ts";
 import { JsonStateStore } from "./json-file.ts";
@@ -142,43 +143,40 @@ export function nextOccurrence(recurrence: Recurrence, after: number, skipDateAt
   throw new Error("No occurrence found in the next eight days");
 }
 
-function validSchedule(value: unknown): value is Schedule {
-  if (!value || typeof value !== "object") return false;
-  const item = value as Partial<Schedule>;
-  if (item.recurrence !== undefined) {
-    if (
-      !item.recurrence ||
-      typeof item.recurrence !== "object" ||
-      typeof item.recurrence.time !== "string" ||
-      typeof item.recurrence.timezone !== "string" ||
-      (item.recurrence.weekdays !== undefined && !Array.isArray(item.recurrence.weekdays))
-    )
-      return false;
+const isoDateString = z.string().refine((value) => Number.isFinite(Date.parse(value)));
+
+const storedRecurrenceSchema = z
+  .object({
+    time: z.string(),
+    timezone: z.string(),
+    weekdays: z.array(z.number()).optional(),
+  })
+  .refine((value) => {
     try {
-      validateRecurrence(item.recurrence);
+      validateRecurrence(value);
+      return true;
     } catch {
       return false;
     }
-  }
-  return (
-    typeof item.id === "string" &&
-    item.id.length > 0 &&
-    typeof item.creatorId === "string" &&
-    item.creatorId.length > 0 &&
-    typeof item.authorId === "string" &&
-    item.authorId.length > 0 &&
-    typeof item.userId === "string" &&
-    /^[UW][A-Z0-9]{2,}$/.test(item.userId) &&
-    typeof item.text === "string" &&
-    item.text.length > 0 &&
-    item.text.length <= MAX_DIRECT_MESSAGE_CHARACTERS &&
-    typeof item.nextAt === "string" &&
-    Number.isFinite(Date.parse(item.nextAt)) &&
-    (item.status === "active" || item.status === "completed" || item.status === "failed") &&
-    (item.finishedAt === undefined ||
-      (typeof item.finishedAt === "string" && Number.isFinite(Date.parse(item.finishedAt))))
-  );
-}
+  });
+
+const storedScheduleSchema = z.object({
+  id: z.string().min(1),
+  creatorId: z.string().min(1),
+  authorId: z.string().min(1),
+  userId: z.string().regex(/^[UW][A-Z0-9]{2,}$/),
+  text: z.string().min(1).max(MAX_DIRECT_MESSAGE_CHARACTERS),
+  nextAt: isoDateString,
+  recurrence: storedRecurrenceSchema.optional(),
+  status: z.enum(["active", "completed", "failed"]),
+  finishedAt: isoDateString.optional(),
+  lastError: z.string().optional(),
+});
+
+const storedScheduleStoreSchema = z.object({
+  version: z.literal(1),
+  schedules: z.array(storedScheduleSchema),
+});
 
 export class ScheduleService {
   private readonly items = new Map<string, Schedule>();
@@ -202,15 +200,9 @@ export class ScheduleService {
       corruptMessage: "Schedule store unreadable; moved aside",
       log: this.log,
       parse: (raw) => {
-        if (
-          !raw ||
-          typeof raw !== "object" ||
-          (raw as { version?: unknown }).version !== 1 ||
-          !Array.isArray((raw as { schedules?: unknown }).schedules) ||
-          !(raw as { schedules: unknown[] }).schedules.every(validSchedule)
-        )
-          throw new Error("Invalid schedule store");
-        return raw as { version: 1; schedules: Schedule[] };
+        const parsed = storedScheduleStoreSchema.safeParse(raw);
+        if (!parsed.success) throw new Error("Invalid schedule store");
+        return parsed.data;
       },
     });
     const stored = this.store.load();
