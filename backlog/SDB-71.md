@@ -1,11 +1,11 @@
 ---
 id: SDB-71
 title: Fix Slack catch-up missed-message bugs, thread reply heuristics, and DM denial handling
-status: in-progress
+status: done
 priority: high
 labels: [reliability, slack]
 created: 2026-12-07T17:22:07Z
-updated: 2026-12-07T17:46:33Z
+updated: 2026-12-07T17:47:23Z
 ---
 
 Several edge cases in Slack event handling, catch-up reconciliation, and Pi session listing cause dropped messages, false auto-replies, or silent auth failures:
