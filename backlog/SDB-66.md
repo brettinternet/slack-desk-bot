@@ -5,7 +5,7 @@ status: in-progress
 priority: medium
 labels: [performance, reliability]
 created: 2026-12-07T17:22:05Z
-updated: 2026-12-07T17:59:31Z
+updated: 2026-12-07T18:10:46Z
 ---
 
 Slack directory caching and history lookups have unbounded memory growth, cache poisoning, duplicate API calls, and unnecessary full-history scans:
@@ -25,8 +25,13 @@ Scope:
 
 ## Acceptance criteria
 
-- [ ] A single shared Slack user directory/cache serves SlackAgent, findPeople, and GitSlackIdentityResolver with bounded size and TTL eviction.
-- [ ] Transient users.info failures do not permanently poison userCache with raw user IDs; sendDirectMessage() performs at most one users.info call per recipient and rejects is_app_user accounts.
-- [ ] ownedChannelThreads is size-bounded and explicitThreadUserMentions() stops after a bounded page cap.
-- [ ] auditDms() without --since stops paginating DM channels and threads once history is older than the 100th newest collected message, verified by unit tests.
-- [ ] task check and task test pass.
+- [x] A single shared Slack user directory/cache serves SlackAgent, findPeople, and GitSlackIdentityResolver with bounded size and TTL eviction.
+      Evidence: Added SlackUserDirectory in src/slack-user-directory.ts with bounded LRU and TTL eviction, wired in src/application.ts into SlackAgent, findPeople, and GitSlackIdentityResolver (src/backend-table.ts, src/git-slack-identities.ts); verified by test/application.test.ts and test/git-slack-identities.test.ts
+- [x] Transient users.info failures do not permanently poison userCache with raw user IDs; sendDirectMessage() performs at most one users.info call per recipient and rejects is_app_user accounts.
+      Evidence: SlackAgent.resolveUser skips caching transient users.info failures; sendDirectMessage reuses cached/fetched user info (at most one users.info call per recipient) and rejects user.is_app_user alongside user.is_bot; verified in test/slack.test.ts
+- [x] ownedChannelThreads is size-bounded and explicitThreadUserMentions() stops after a bounded page cap.
+      Evidence: SlackAgent.ownedChannelThreads is LRU-bounded (default 1,000, configurable via maxOwnedChannelThreads) and explicitThreadUserMentions stops after MAX_EXPLICIT_MENTION_PAGES (10 pages); verified in test/slack.test.ts
+- [x] auditDms() without --since stops paginating DM channels and threads once history is older than the 100th newest collected message, verified by unit tests.
+      Evidence: auditDms() in src/local-cli.ts tracks the 100th-newest timestamp watermark in recentOnly mode, passes it as oldest to DM channel and thread requests, and stops channel/thread pagination once history is older than the watermark; verified in test/local-cli.test.ts
+- [x] task check and task test pass.
+      Evidence: task check (tsc --noEmit + prettier) and task test (499 pass, 0 fail across 34 files) and task check:staged all pass
