@@ -31,7 +31,7 @@ import { AutomationService } from "./automations.ts";
 import { linearIssueSource } from "./linear-automation-source.ts";
 import { githubSources } from "./github-automation-source.ts";
 import { checkGithubReadiness, githubCliClient, githubJsonLookup } from "./github-client.ts";
-import { McpContextProvider } from "./mcp-context.ts";
+import { type McpConfig, McpContextProvider } from "./mcp-context.ts";
 
 interface SlackLifecycle extends Partial<ConversationInspector> {
   start(): Promise<void>;
@@ -67,7 +67,8 @@ interface ApplicationDependencies {
   homeDirectory?: string;
   agentDirectory?: string;
   environment?: NodeJS.ProcessEnv;
-  createBackend?: (config: Config) => RuntimeBackend;
+  createMcpProvider?: (config: McpConfig) => McpContextProvider;
+  createBackend?: (config: Config, mcpProvider?: McpContextProvider) => RuntimeBackend;
   createSlackAgent?: (options: {
     config: Config;
     agent: RuntimeBackend;
@@ -102,8 +103,11 @@ export interface RunningApplication {
   stop(onStage?: (stage: ShutdownStage) => void): Promise<void>;
 }
 
-function defaultBackend(config: Config): RuntimeBackend {
-  return new QueuedAgentBackend(BACKENDS[config.agentBackend].create(config), config.queueLimits);
+function defaultBackend(config: Config, mcpProvider?: McpContextProvider): RuntimeBackend {
+  return new QueuedAgentBackend(
+    BACKENDS[config.agentBackend].create(config, { mcpProvider }),
+    config.queueLimits,
+  );
 }
 
 function isInsideDirectory(filePath: string, directoryPath: string): boolean {
@@ -169,12 +173,24 @@ export async function startApplication(
     );
   }
 
-  await BACKENDS[config.agentBackend].checkReady(config, {
-    pi: dependencies.piReady ?? checkPiReadiness,
-    codex: dependencies.codexReady ?? checkCodexReadiness,
-    claude: dependencies.claudeReady ?? checkClaudeReadiness,
-    github: dependencies.githubReady ?? checkGithubReadiness,
-  });
+  const mcpProvider = config.mcp
+    ? (dependencies.createMcpProvider ?? ((mcpConfig) => new McpContextProvider(mcpConfig)))(
+        config.mcp.config,
+      )
+    : undefined;
+
+  try {
+    await BACKENDS[config.agentBackend].checkReady(config, {
+      pi: dependencies.piReady ?? checkPiReadiness,
+      codex: dependencies.codexReady ?? checkCodexReadiness,
+      claude: dependencies.claudeReady ?? checkClaudeReadiness,
+      github: dependencies.githubReady ?? checkGithubReadiness,
+      mcpProvider,
+    });
+  } catch (error) {
+    await mcpProvider?.close().catch(() => {});
+    throw error;
+  }
 
   const statePaths = resolveServiceStatePaths(config.socketPath);
   const abuse = new AbuseGate({
@@ -184,7 +200,7 @@ export async function startApplication(
     log,
   });
   const health = new HealthState();
-  const backend = (dependencies.createBackend ?? defaultBackend)(config);
+  const backend = (dependencies.createBackend ?? defaultBackend)(config, mcpProvider);
   const agent = new ConversationCoordinator(backend);
   let slack: SlackLifecycle;
   const schedules = new ScheduleService(
@@ -205,9 +221,7 @@ export async function startApplication(
       ? new AutomationService(
           statePaths.automationsPath,
           {
-            ...(linearConfigured
-              ? { "linear-issue": linearIssueSource(new McpContextProvider(config.mcp!.config)) }
-              : {}),
+            ...(linearConfigured ? { "linear-issue": linearIssueSource(mcpProvider!) } : {}),
             ...(config.github
               ? githubSources(githubJsonLookup(githubCliClient()), config.github.repos)
               : {}),
@@ -307,6 +321,16 @@ export async function startApplication(
     health.markBackendDisposed();
     onStage?.("backend");
     agent.dispose();
+    if (mcpProvider) {
+      try {
+        await mcpProvider.close();
+      } catch (error) {
+        if (cleanupError === undefined) {
+          cleanupError = error;
+          failedStage = "backend";
+        }
+      }
+    }
     if (cleanupError) {
       // Cleanup is best effort, so later stages still run; report the stage
       // that actually failed rather than the last one attempted.
@@ -324,6 +348,7 @@ export async function startApplication(
     });
   } catch {
     agent.dispose();
+    await mcpProvider?.close().catch(() => {});
     throw new Error(
       `Health port ${config.healthPort} is unavailable; stop its listener or change SLACK_AGENT_HEALTH_PORT`,
     );

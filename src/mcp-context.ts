@@ -1,9 +1,14 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import {
+  StreamableHTTPClientTransport,
+  StreamableHTTPError,
+} from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import {
   DEFAULT_MAX_BYTES,
   DEFAULT_MAX_LINES,
@@ -23,6 +28,7 @@ const SHA256 = /^[a-f0-9]{64}$/;
 const MAX_SCHEMA_BYTES = 50 * 1024;
 const MAX_SCHEMA_DEPTH = 20;
 const MCP_TIMEOUT_MS = 30_000;
+const DEFAULT_MCP_IDLE_TIMEOUT_MS = 5 * 60_000;
 const MAX_CATALOG_PAGES = 20;
 const MAX_CATALOG_TOOLS = 500;
 
@@ -60,6 +66,7 @@ interface McpClientConnection {
     options?: { signal?: AbortSignal; timeout?: number; maxTotalTimeout?: number },
   ): Promise<unknown>;
   close(): Promise<void>;
+  onclose?: () => void;
 }
 
 export interface DiscoveredMcpTool {
@@ -72,6 +79,7 @@ export interface DiscoveredMcpTool {
 
 export interface McpContextDependencies {
   connect?: (server: McpServerConfig, signal?: AbortSignal) => Promise<McpClientConnection>;
+  idleTimeoutMs?: number;
 }
 
 function record(value: unknown, label: string): Record<string, unknown> {
@@ -128,13 +136,15 @@ function hasControlCharacter(value: string): boolean {
   return false;
 }
 
-export function readMcpToken(tokenFile: string): string {
-  const metadata = statSync(tokenFile, { throwIfNoEntry: false });
-  if (!metadata?.isFile()) throw new Error(`MCP token file is not a file: ${tokenFile}`);
-  if (metadata.size > MAX_MCP_TOKEN_FILE_BYTES) {
-    throw new Error(`MCP token file exceeds ${MAX_MCP_TOKEN_FILE_BYTES} bytes: ${tokenFile}`);
-  }
-  const raw = readFileSync(tokenFile);
+interface CachedMcpToken {
+  mtimeMs: number;
+  ctimeMs: number;
+  size: number;
+  ino: number;
+  token: string;
+}
+
+function parseMcpToken(raw: Buffer, tokenFile: string): string {
   if (raw.byteLength > MAX_MCP_TOKEN_FILE_BYTES) {
     throw new Error(`MCP token file exceeds ${MAX_MCP_TOKEN_FILE_BYTES} bytes: ${tokenFile}`);
   }
@@ -144,6 +154,63 @@ export function readMcpToken(tokenFile: string): string {
     throw new Error(`MCP token file must not contain newlines or control characters: ${tokenFile}`);
   }
   return token;
+}
+
+export function readMcpToken(tokenFile: string): string {
+  const metadata = statSync(tokenFile, { throwIfNoEntry: false });
+  if (!metadata?.isFile()) throw new Error(`MCP token file is not a file: ${tokenFile}`);
+  if (metadata.size > MAX_MCP_TOKEN_FILE_BYTES) {
+    throw new Error(`MCP token file exceeds ${MAX_MCP_TOKEN_FILE_BYTES} bytes: ${tokenFile}`);
+  }
+  return parseMcpToken(readFileSync(tokenFile), tokenFile);
+}
+
+export async function readMcpTokenAsync(
+  tokenFile: string,
+  cache?: Map<string, CachedMcpToken>,
+): Promise<string> {
+  let metadata;
+  try {
+    metadata = await stat(tokenFile);
+  } catch (error) {
+    cache?.delete(tokenFile);
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+      throw new Error(`MCP token file is not a file: ${tokenFile}`);
+    }
+    throw error;
+  }
+  if (!metadata.isFile()) {
+    cache?.delete(tokenFile);
+    throw new Error(`MCP token file is not a file: ${tokenFile}`);
+  }
+  if (metadata.size > MAX_MCP_TOKEN_FILE_BYTES) {
+    cache?.delete(tokenFile);
+    throw new Error(`MCP token file exceeds ${MAX_MCP_TOKEN_FILE_BYTES} bytes: ${tokenFile}`);
+  }
+  const cached = cache?.get(tokenFile);
+  if (
+    cached &&
+    cached.mtimeMs === metadata.mtimeMs &&
+    cached.ctimeMs === metadata.ctimeMs &&
+    cached.size === metadata.size &&
+    cached.ino === metadata.ino
+  ) {
+    return cached.token;
+  }
+  try {
+    const token = parseMcpToken(await readFile(tokenFile), tokenFile);
+    cache?.set(tokenFile, {
+      mtimeMs: metadata.mtimeMs,
+      ctimeMs: metadata.ctimeMs,
+      size: metadata.size,
+      ino: metadata.ino,
+      token,
+    });
+    return token;
+  } catch (error) {
+    cache?.delete(tokenFile);
+    throw error;
+  }
 }
 
 function validateTokenFile(workspace: string, path: string, label: string): string {
@@ -258,8 +325,11 @@ export function loadMcpConfig(
 async function defaultConnect(
   server: McpServerConfig,
   signal?: AbortSignal,
+  tokenCache?: Map<string, CachedMcpToken>,
 ): Promise<McpClientConnection> {
-  const token = server.tokenFile ? readMcpToken(server.tokenFile) : undefined;
+  const token = server.tokenFile
+    ? await readMcpTokenAsync(server.tokenFile, tokenCache)
+    : undefined;
   const client = new Client({ name: "slack-desk-bot", version: "0.1.0" });
   const transport = new StreamableHTTPClientTransport(new URL(server.url), {
     requestInit: {
@@ -280,6 +350,84 @@ function mergeSignals(signal?: AbortSignal): AbortSignal {
   return signal
     ? AbortSignal.any([signal, AbortSignal.timeout(MCP_TIMEOUT_MS)])
     : AbortSignal.timeout(MCP_TIMEOUT_MS);
+}
+
+function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+const BROKEN_TRANSPORT_CODES = new Set([
+  "ECONNRESET",
+  "EPIPE",
+  "UND_ERR_CLOSED",
+  "UND_ERR_SOCKET",
+  "ERR_STREAM_DESTROYED",
+]);
+
+function errorCode(error: unknown): string | undefined {
+  if (!error || typeof error !== "object") return undefined;
+  const direct = (error as { code?: unknown }).code;
+  if (typeof direct === "string") return direct;
+  const cause = (error as { cause?: unknown }).cause;
+  if (cause && typeof cause === "object") {
+    const nested = (cause as { code?: unknown }).code;
+    if (typeof nested === "string") return nested;
+  }
+  return undefined;
+}
+
+function classifyTransportError(error: unknown): "none" | "pre_execution" | "broken" {
+  if (!error || typeof error !== "object") return "none";
+  if (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) {
+    return "none";
+  }
+  if (error instanceof StreamableHTTPError) {
+    return error.code === 404 || error.code === 401 ? "pre_execution" : "none";
+  }
+  if (error instanceof McpError && error.code === ErrorCode.ConnectionClosed) {
+    return "broken";
+  }
+  const code = errorCode(error);
+  if (code === "ECONNREFUSED") return "pre_execution";
+  if (code && BROKEN_TRANSPORT_CODES.has(code)) return "broken";
+  if (error instanceof Error) {
+    if (
+      /^not connected$/i.test(error.message) ||
+      /session.*(expired|not found|invalid|terminated)/i.test(error.message)
+    ) {
+      return "pre_execution";
+    }
+    if (
+      /connection closed|socket hang up|ECONNRESET|EPIPE|UND_ERR_CLOSED|UND_ERR_SOCKET/i.test(
+        error.message,
+      )
+    ) {
+      return "broken";
+    }
+  }
+  return "none";
+}
+
+interface PooledConnection {
+  connection: McpClientConnection;
+  inFlight: number;
+  idleTimer?: ReturnType<typeof setTimeout>;
+  closing?: boolean;
 }
 
 function normalizedResult(result: unknown): { text: string; isError: boolean } {
@@ -314,12 +462,20 @@ function normalizedResult(result: unknown): { text: string; isError: boolean } {
 export class McpContextProvider {
   private catalogPromise?: Promise<DiscoveredMcpTool[]>;
   private readonly connect: NonNullable<McpContextDependencies["connect"]>;
+  private readonly idleTimeoutMs: number;
+  private readonly tokenCache = new Map<string, CachedMcpToken>();
+  private readonly pool = new Map<string, PooledConnection>();
+  private readonly connecting = new Map<string, Promise<PooledConnection>>();
+  private readonly readOnlyTools = new Set<string>();
+  private closed = false;
 
   constructor(
     private readonly config: McpConfig,
     dependencies: McpContextDependencies = {},
   ) {
-    this.connect = dependencies.connect ?? defaultConnect;
+    this.connect =
+      dependencies.connect ?? ((server, signal) => defaultConnect(server, signal, this.tokenCache));
+    this.idleTimeoutMs = dependencies.idleTimeoutMs ?? DEFAULT_MCP_IDLE_TIMEOUT_MS;
   }
 
   catalog(): Promise<DiscoveredMcpTool[]> {
@@ -328,6 +484,25 @@ export class McpContextProvider {
       throw error;
     });
     return this.catalogPromise;
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    this.tokenCache.clear();
+    const entries = [...this.pool.entries()];
+    this.pool.clear();
+    const closings = entries.map(([, entry]) => {
+      if (entry.idleTimer) {
+        clearTimeout(entry.idleTimer);
+        entry.idleTimer = undefined;
+      }
+      entry.closing = true;
+      return entry.connection.close().catch(() => {});
+    });
+    const pending = [...this.connecting.values()];
+    this.connecting.clear();
+    await Promise.allSettled([...closings, ...pending]);
   }
 
   async call(
@@ -370,6 +545,143 @@ export class McpContextProvider {
     return raw;
   }
 
+  private scheduleIdleClose(serverName: string, entry: PooledConnection): void {
+    if (entry.idleTimer) clearTimeout(entry.idleTimer);
+    if (this.idleTimeoutMs <= 0) return;
+    entry.idleTimer = setTimeout(() => {
+      entry.idleTimer = undefined;
+      if (this.pool.get(serverName) === entry && entry.inFlight === 0) {
+        void this.discard(serverName, entry);
+      }
+    }, this.idleTimeoutMs);
+    entry.idleTimer.unref?.();
+  }
+
+  private async discard(serverName: string, entry: PooledConnection): Promise<void> {
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer);
+      entry.idleTimer = undefined;
+    }
+    entry.closing = true;
+    if (this.pool.get(serverName) === entry) {
+      this.pool.delete(serverName);
+    }
+    await entry.connection.close().catch(() => {});
+  }
+
+  private release(serverName: string, entry: PooledConnection): void {
+    entry.inFlight = Math.max(0, entry.inFlight - 1);
+    if (
+      entry.inFlight === 0 &&
+      !this.closed &&
+      !entry.closing &&
+      this.pool.get(serverName) === entry
+    ) {
+      this.scheduleIdleClose(serverName, entry);
+    }
+  }
+
+  private async acquire(
+    serverName: string,
+    server: McpServerConfig,
+    signal?: AbortSignal,
+  ): Promise<{ entry: PooledConnection; reused: boolean }> {
+    if (this.closed) throw new Error("MCP context provider is closed");
+    signal?.throwIfAborted();
+
+    const existing = this.pool.get(serverName);
+    if (existing && !existing.closing) {
+      if (existing.idleTimer) {
+        clearTimeout(existing.idleTimer);
+        existing.idleTimer = undefined;
+      }
+      existing.inFlight++;
+      return { entry: existing, reused: true };
+    }
+
+    let pending = this.connecting.get(serverName);
+    if (!pending) {
+      const connectPromise = this.connect(server, AbortSignal.timeout(MCP_TIMEOUT_MS)).then(
+        async (connection) => {
+          if (this.closed) {
+            await connection.close().catch(() => {});
+            throw new Error("MCP context provider is closed");
+          }
+          const entry: PooledConnection = { connection, inFlight: 0 };
+          const previousOnClose = connection.onclose;
+          connection.onclose = () => {
+            previousOnClose?.();
+            if (this.pool.get(serverName) === entry) {
+              this.pool.delete(serverName);
+              if (entry.idleTimer) {
+                clearTimeout(entry.idleTimer);
+                entry.idleTimer = undefined;
+              }
+              entry.closing = true;
+            }
+          };
+          this.pool.set(serverName, entry);
+          this.scheduleIdleClose(serverName, entry);
+          return entry;
+        },
+      );
+      pending = connectPromise.finally(() => {
+        if (this.connecting.get(serverName) === pending) {
+          this.connecting.delete(serverName);
+        }
+      });
+      this.connecting.set(serverName, pending);
+    }
+
+    const entry = await raceWithSignal(pending, signal);
+    if (this.closed) throw new Error("MCP context provider is closed");
+    if (entry.closing || this.pool.get(serverName) !== entry) {
+      return this.acquire(serverName, server, signal);
+    }
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer);
+      entry.idleTimer = undefined;
+    }
+    entry.inFlight++;
+    return { entry, reused: false };
+  }
+
+  private async withConnection<T>(
+    serverName: string,
+    server: McpServerConfig,
+    signal: AbortSignal | undefined,
+    readOnly: boolean,
+    operation: (connection: McpClientConnection) => Promise<T>,
+  ): Promise<T> {
+    let attempt = 0;
+    while (true) {
+      const { entry, reused } = await this.acquire(serverName, server, signal);
+      let discarded = false;
+      try {
+        return await operation(entry.connection);
+      } catch (error) {
+        const transportFailure = classifyTransportError(error);
+        if (transportFailure !== "none") {
+          discarded = true;
+          await this.discard(serverName, entry);
+          const canRetry =
+            attempt === 0 &&
+            reused &&
+            !signal?.aborted &&
+            !this.closed &&
+            (transportFailure === "pre_execution" || readOnly);
+          if (canRetry) {
+            attempt++;
+            continue;
+          }
+        }
+        throw error;
+      } finally {
+        if (!discarded) this.release(serverName, entry);
+      }
+    }
+  }
+
   private async invoke(
     serverName: string,
     remoteName: string,
@@ -378,69 +690,74 @@ export class McpContextProvider {
   ): Promise<unknown> {
     const server = this.config.servers[serverName];
     if (!server?.allowedTools[remoteName]) throw new Error("MCP tool is not allowed");
-    const connection = await this.connect(server, mergeSignals(signal));
-    try {
-      return await connection.callTool({ name: remoteName, arguments: arguments_ }, undefined, {
+    const readOnly = this.readOnlyTools.has(`${serverName}\0${remoteName}`);
+    return this.withConnection(serverName, server, signal, readOnly, (connection) =>
+      connection.callTool({ name: remoteName, arguments: arguments_ }, undefined, {
         signal: mergeSignals(signal),
         timeout: MCP_TIMEOUT_MS,
         maxTotalTimeout: MCP_TIMEOUT_MS,
-      });
-    } finally {
-      await connection.close().catch(() => {});
-    }
+      }),
+    );
   }
 
   private async discover(): Promise<DiscoveredMcpTool[]> {
     const discovered: DiscoveredMcpTool[] = [];
     for (const [serverName, server] of Object.entries(this.config.servers)) {
-      const connection = await this.connect(server, AbortSignal.timeout(MCP_TIMEOUT_MS));
-      try {
-        const remoteTools = new Map<string, RemoteTool>();
-        let cursor: string | undefined;
-        let pages = 0;
-        do {
-          if (++pages > MAX_CATALOG_PAGES)
-            throw new Error(`MCP catalog has too many pages: ${serverName}`);
-          const result = await connection.listTools(cursor ? { cursor } : undefined, {
-            signal: AbortSignal.timeout(MCP_TIMEOUT_MS),
-            timeout: MCP_TIMEOUT_MS,
-          });
-          for (const tool of result.tools) remoteTools.set(tool.name, tool);
-          if (remoteTools.size > MAX_CATALOG_TOOLS) {
-            throw new Error(`MCP catalog has too many tools: ${serverName}`);
-          }
-          cursor = result.nextCursor;
-        } while (cursor);
+      const remoteTools = await this.withConnection(
+        serverName,
+        server,
+        undefined,
+        true,
+        async (connection) => {
+          const found = new Map<string, RemoteTool>();
+          let cursor: string | undefined;
+          let pages = 0;
+          do {
+            if (++pages > MAX_CATALOG_PAGES)
+              throw new Error(`MCP catalog has too many pages: ${serverName}`);
+            const result = await connection.listTools(cursor ? { cursor } : undefined, {
+              signal: AbortSignal.timeout(MCP_TIMEOUT_MS),
+              timeout: MCP_TIMEOUT_MS,
+            });
+            for (const tool of result.tools) found.set(tool.name, tool);
+            if (found.size > MAX_CATALOG_TOOLS) {
+              throw new Error(`MCP catalog has too many tools: ${serverName}`);
+            }
+            cursor = result.nextCursor;
+          } while (cursor);
+          return found;
+        },
+      );
 
-        for (const [remoteName, policy] of Object.entries(server.allowedTools)) {
-          const remote = remoteTools.get(remoteName);
-          if (!remote)
-            throw new Error(`Allowed MCP tool is unavailable: ${serverName}/${remoteName}`);
-          if (remote.annotations?.destructiveHint === true) {
-            throw new Error(`Allowed MCP tool is marked destructive: ${serverName}/${remoteName}`);
-          }
-          if (remote.inputSchema.type !== "object") {
-            throw new Error(`MCP tool schema must be an object: ${serverName}/${remoteName}`);
-          }
-          const schemaJson = canonicalJson(remote.inputSchema);
-          if (Buffer.byteLength(schemaJson) > MAX_SCHEMA_BYTES) {
-            throw new Error(`MCP tool schema is too large: ${serverName}/${remoteName}`);
-          }
-          validateSchema(remote.inputSchema, `MCP tool ${serverName}/${remoteName}`);
-          const digest = mcpSchemaSha256(remote.inputSchema);
-          if (policy.schemaSha256 && policy.schemaSha256 !== digest) {
-            throw new Error(`MCP tool schema changed: ${serverName}/${remoteName}`);
-          }
-          discovered.push({
-            serverName,
-            remoteName,
-            localName: policy.localName!,
-            description: `Read-only context from the configured ${serverName} MCP service. Call ${remoteName}.`,
-            inputSchema: Type.Unsafe(remote.inputSchema),
-          });
+      for (const [remoteName, policy] of Object.entries(server.allowedTools)) {
+        const remote = remoteTools.get(remoteName);
+        if (!remote)
+          throw new Error(`Allowed MCP tool is unavailable: ${serverName}/${remoteName}`);
+        if (remote.annotations?.destructiveHint === true) {
+          throw new Error(`Allowed MCP tool is marked destructive: ${serverName}/${remoteName}`);
         }
-      } finally {
-        await connection.close().catch(() => {});
+        if (remote.inputSchema.type !== "object") {
+          throw new Error(`MCP tool schema must be an object: ${serverName}/${remoteName}`);
+        }
+        const schemaJson = canonicalJson(remote.inputSchema);
+        if (Buffer.byteLength(schemaJson) > MAX_SCHEMA_BYTES) {
+          throw new Error(`MCP tool schema is too large: ${serverName}/${remoteName}`);
+        }
+        validateSchema(remote.inputSchema, `MCP tool ${serverName}/${remoteName}`);
+        const digest = mcpSchemaSha256(remote.inputSchema);
+        if (policy.schemaSha256 && policy.schemaSha256 !== digest) {
+          throw new Error(`MCP tool schema changed: ${serverName}/${remoteName}`);
+        }
+        if (remote.annotations?.readOnlyHint === true) {
+          this.readOnlyTools.add(`${serverName}\0${remoteName}`);
+        }
+        discovered.push({
+          serverName,
+          remoteName,
+          localName: policy.localName!,
+          description: `Read-only context from the configured ${serverName} MCP service. Call ${remoteName}.`,
+          inputSchema: Type.Unsafe(remote.inputSchema),
+        });
       }
     }
     return discovered;

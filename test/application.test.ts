@@ -9,6 +9,7 @@ import type { QueueSnapshot } from "../src/agent.ts";
 import { resolveServiceStatePaths, resolveStateDir, startApplication } from "../src/application.ts";
 import type { Config } from "../src/config.ts";
 import type { StructuredLog } from "../src/log.ts";
+import { McpContextProvider } from "../src/mcp-context.ts";
 import type { ScheduleService } from "../src/schedules.ts";
 import { SlackAuthenticationError } from "../src/slack.ts";
 
@@ -78,6 +79,118 @@ function backend() {
 }
 
 describe("application startup", () => {
+  test("shares one McpContextProvider across readiness, backend, and Linear automations and closes it on shutdown", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "slack-desk-app-mcp-"));
+    const socketPath = join(dir, "control.sock");
+    let providersCreated = 0;
+    let connects = 0;
+    let listToolsCalls = 0;
+    let closes = 0;
+    let backendProvider: McpContextProvider | undefined;
+    let automations: AutomationService | undefined;
+
+    const mcpConfig: Config["mcp"] = {
+      path: join(dir, "mcp.json"),
+      config: {
+        version: 1,
+        servers: {
+          linear: {
+            url: "https://mcp.linear.app/mcp/readonly",
+            allowedTools: {
+              get_issue: { localName: "linear_get_issue" },
+            },
+          },
+        },
+      },
+    };
+
+    const createMcpProvider = (cfg: NonNullable<Config["mcp"]>["config"]) => {
+      providersCreated++;
+      return new McpContextProvider(cfg, {
+        connect: async () => {
+          connects++;
+          return {
+            listTools: async () => {
+              listToolsCalls++;
+              return {
+                tools: [
+                  {
+                    name: "get_issue",
+                    inputSchema: { type: "object" as const },
+                    annotations: { readOnlyHint: true },
+                  },
+                ],
+              };
+            },
+            callTool: async () => ({
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({
+                    id: "ENG-42",
+                    status: "In Progress",
+                    statusType: "started",
+                    url: "https://linear.app/issue/ENG-42",
+                  }),
+                },
+              ],
+            }),
+            close: async () => {
+              closes++;
+            },
+          };
+        },
+      });
+    };
+
+    try {
+      const application = await startApplication(
+        { ...config(), socketPath, mcp: mcpConfig },
+        {
+          piReady: async () => "Pi ready",
+          createMcpProvider,
+          createBackend: (_cfg, mcpProvider) => {
+            backendProvider = mcpProvider;
+            return backend();
+          },
+          createSlackAgent: (options) => {
+            automations = options.automations;
+            return { start: async () => {}, stop: async () => {} };
+          },
+          createLocalControl: () => ({ start: async () => {}, stop: async () => {} }),
+        },
+      );
+
+      expect(providersCreated).toBe(1);
+      expect(connects).toBe(1);
+      expect(listToolsCalls).toBe(1);
+      expect(backendProvider).toBeDefined();
+
+      // Backend calling catalog() reuses the catalog already discovered during readiness.
+      const catalog = await backendProvider!.catalog();
+      expect(catalog).toHaveLength(1);
+      expect(listToolsCalls).toBe(1);
+      expect(connects).toBe(1);
+
+      // Linear automation uses the same pooled provider session without opening a second connection.
+      expect(automations).toBeDefined();
+      await automations!.create(
+        {
+          source: { kind: "linear-issue", id: "ENG-42" },
+          condition: { field: "status", equals: "Done" },
+        },
+        "U_TEST",
+      );
+      expect(connects).toBe(1);
+      expect(closes).toBe(0);
+
+      await application.stop();
+      expect(closes).toBe(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("offers GitHub watches without Linear only when runtime lookup is configured", async () => {
     let seen: AutomationService | undefined;
     const setup = async (github?: Config["github"], githubReady = async () => "gh ready") =>

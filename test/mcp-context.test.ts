@@ -8,11 +8,13 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import {
   loadMcpConfig,
   MAX_MCP_TOKEN_FILE_BYTES,
   McpContextProvider,
   mcpSchemaSha256,
+  readMcpTokenAsync,
 } from "../src/mcp-context.ts";
 
 function fixture() {
@@ -204,7 +206,7 @@ describe("MCP configuration", () => {
 });
 
 describe("MCP context provider", () => {
-  test("discovers only configured tools and closes discovery and call connections", async () => {
+  test("discovers only configured tools, reuses pooled sessions across calls, and closes on close()", async () => {
     const schema = {
       type: "object" as const,
       properties: { query: { type: "string" } },
@@ -269,14 +271,177 @@ describe("MCP context provider", () => {
           "Read-only context from the configured linear MCP service. Call search_issues.",
       },
     ]);
-    expect(closed).toEqual(["1"]);
+    expect(connectionNumber).toBe(1);
+    expect(closed).toEqual([]);
 
     await expect(provider.call("linear", "search_issues", { query: "timeout" })).resolves.toBe(
       "Issue ENG-123",
     );
-    expect(calls).toEqual([{ name: "search_issues", arguments: { query: "timeout" } }]);
-    expect(closed).toEqual(["1", "2"]);
+    await expect(provider.call("linear", "search_issues", { query: "latency" })).resolves.toBe(
+      "Issue ENG-123",
+    );
+    expect(connectionNumber).toBe(1);
+    expect(calls).toEqual([
+      { name: "search_issues", arguments: { query: "timeout" } },
+      { name: "search_issues", arguments: { query: "latency" } },
+    ]);
+    expect(closed).toEqual([]);
     await expect(provider.call("linear", "create_issue", {})).rejects.toThrow("not allowed");
+
+    await provider.close();
+    await provider.close();
+    expect(closed).toEqual(["1"]);
+  });
+
+  test("evicts idle pooled connections and reconnects cleanly on the next call", async () => {
+    const closed: string[] = [];
+    let connectionNumber = 0;
+    const provider = new McpContextProvider(
+      {
+        version: 1,
+        servers: {
+          linear: {
+            url: "https://mcp.linear.app/mcp/readonly",
+            allowedTools: { search_issues: { localName: "linear_search" } },
+          },
+        },
+      },
+      {
+        idleTimeoutMs: 25,
+        connect: async () => {
+          const id = String(++connectionNumber);
+          return {
+            listTools: async () => ({ tools: [] }),
+            callTool: async () => ({ content: [{ type: "text", text: `conn-${id}` }] }),
+            close: async () => {
+              closed.push(id);
+            },
+          };
+        },
+      },
+    );
+
+    try {
+      expect(await provider.call("linear", "search_issues", {})).toBe("conn-1");
+      expect(await provider.call("linear", "search_issues", {})).toBe("conn-1");
+      expect(closed).toEqual([]);
+
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(closed).toEqual(["1"]);
+
+      expect(await provider.call("linear", "search_issues", {})).toBe("conn-2");
+      expect(connectionNumber).toBe(2);
+    } finally {
+      await provider.close();
+    }
+    expect(closed).toEqual(["1", "2"]);
+  });
+
+  test("recovers after stale sessions or broken connections without blindly retrying non-read-only calls", async () => {
+    const schema = { type: "object" as const };
+    const closed: string[] = [];
+    let connectionNumber = 0;
+    let latestConnection: { onclose?: () => void } | undefined;
+    let failMode: "none" | "expired" | "broken" = "none";
+
+    const provider = new McpContextProvider(
+      {
+        version: 1,
+        servers: {
+          linear: {
+            url: "https://mcp.linear.app/mcp/readonly",
+            allowedTools: {
+              read_tool: { localName: "linear_read" },
+              unknown_mutability: { localName: "linear_unknown" },
+            },
+          },
+        },
+      },
+      {
+        connect: async () => {
+          const id = String(++connectionNumber);
+          const connection = {
+            onclose: undefined as (() => void) | undefined,
+            listTools: async () => ({
+              tools: [
+                {
+                  name: "read_tool",
+                  inputSchema: schema,
+                  annotations: { readOnlyHint: true },
+                },
+                {
+                  name: "unknown_mutability",
+                  inputSchema: schema,
+                },
+              ],
+            }),
+            callTool: async (params: { name: string }) => {
+              if (failMode === "expired") {
+                failMode = "none";
+                throw new StreamableHTTPError(404, "Session not found");
+              }
+              if (failMode === "broken") {
+                failMode = "none";
+                throw new Error("Connection closed");
+              }
+              return { content: [{ type: "text", text: `${params.name}@${id}` }] };
+            },
+            close: async () => {
+              closed.push(id);
+            },
+          };
+          latestConnection = connection;
+          return connection;
+        },
+      },
+    );
+
+    try {
+      await provider.catalog();
+      expect(await provider.call("linear", "read_tool", {})).toBe("read_tool@1");
+
+      // Expired MCP session (HTTP 404) reconnects once transparently even for unknown_mutability.
+      failMode = "expired";
+      expect(await provider.call("linear", "unknown_mutability", {})).toBe("unknown_mutability@2");
+      expect(closed).toEqual(["1"]);
+
+      // Mid-flight broken transport on a readOnlyHint=true tool reconnects once transparently.
+      failMode = "broken";
+      expect(await provider.call("linear", "read_tool", {})).toBe("read_tool@3");
+      expect(closed).toEqual(["1", "2"]);
+
+      // Mid-flight broken transport on a tool without readOnlyHint=true evicts without blindly retrying,
+      // and the subsequent call recovers cleanly on a fresh session.
+      failMode = "broken";
+      await expect(provider.call("linear", "unknown_mutability", {})).rejects.toThrow(
+        "Connection closed",
+      );
+      expect(closed).toEqual(["1", "2", "3"]);
+      expect(await provider.call("linear", "unknown_mutability", {})).toBe("unknown_mutability@4");
+
+      // Unexpected transport close while idle evicts the session before the next call.
+      latestConnection!.onclose?.();
+      expect(await provider.call("linear", "read_tool", {})).toBe("read_tool@5");
+    } finally {
+      await provider.close();
+    }
+    expect(closed).toEqual(["1", "2", "3", "5"]);
+  });
+
+  test("caches token file reads asynchronously and reloads when the token file changes", async () => {
+    const paths = fixture();
+    const cache = new Map();
+
+    expect(await readMcpTokenAsync(paths.tokenFile, cache)).toBe("test-token");
+    expect(cache.size).toBe(1);
+    expect(await readMcpTokenAsync(paths.tokenFile, cache)).toBe("test-token");
+
+    writeFileSync(paths.tokenFile, "rotated-longer-token\n", { mode: 0o600 });
+    expect(await readMcpTokenAsync(paths.tokenFile, cache)).toBe("rotated-longer-token");
+
+    writeFileSync(paths.tokenFile, "bad\ntoken\n", { mode: 0o600 });
+    await expect(readMcpTokenAsync(paths.tokenFile, cache)).rejects.toThrow("newlines or control");
+    expect(cache.size).toBe(0);
   });
 
   test("returns bounded full JSON to trusted service code without exposing it to the agent", async () => {

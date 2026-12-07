@@ -14,13 +14,18 @@ export interface BackendReadinessChecks {
   codex(config: Config): Promise<string>;
   claude(config: Config): Promise<string>;
   github(): Promise<string>;
+  mcpProvider?: McpContextProvider;
+}
+
+export interface BackendCreateOptions {
+  mcpProvider?: McpContextProvider;
 }
 
 interface BackendDefinition {
   label: string;
   storageSetting: string;
   hasConversationStore: boolean;
-  create(config: Config): AgentBackend;
+  create(config: Config, options?: BackendCreateOptions): AgentBackend;
   checkReady(config: Config, checks: BackendReadinessChecks): Promise<string>;
   sessionHome(config: Config): string;
   serviceDir?(config: Config): string;
@@ -31,7 +36,7 @@ export const BACKENDS: Record<AgentBackendKind, BackendDefinition> = {
     label: "Pi",
     storageSetting: "SLACK_AGENT_SESSION_DIR",
     hasConversationStore: true,
-    create: (config) =>
+    create: (config, options) =>
       new PiBackend(config.workspace, {
         mode: config.agentMode,
         commandMode: config.agentCommandMode,
@@ -44,7 +49,9 @@ export const BACKENDS: Record<AgentBackendKind, BackendDefinition> = {
             loadSlackUsers(config.slackBotToken),
           ),
         },
-        mcpProvider: config.mcp ? new McpContextProvider(config.mcp.config) : undefined,
+        mcpProvider:
+          options?.mcpProvider ??
+          (config.mcp ? new McpContextProvider(config.mcp.config) : undefined),
         automationKinds: [
           ...(config.mcp?.config.servers.linear?.allowedTools.get_issue
             ? ["linear-issue" as const]
@@ -60,8 +67,13 @@ export const BACKENDS: Record<AgentBackendKind, BackendDefinition> = {
       const model = await checks.pi(config.workspace);
       const github = config.github ? `; ${await checks.github()}` : "";
       if (!config.mcp) return model + github;
-      const catalog = await new McpContextProvider(config.mcp.config).catalog();
-      return `${model}${github}; ${catalog.length} allowed MCP context tool${catalog.length === 1 ? "" : "s"} available`;
+      const provider = checks.mcpProvider ?? new McpContextProvider(config.mcp.config);
+      try {
+        const catalog = await provider.catalog();
+        return `${model}${github}; ${catalog.length} allowed MCP context tool${catalog.length === 1 ? "" : "s"} available`;
+      } finally {
+        if (!checks.mcpProvider) await provider.close();
+      }
     },
     sessionHome: (config) => config.sessionDir ?? defaultSessionDirectory(config.workspace),
   },
