@@ -1,11 +1,11 @@
 ---
 id: SDB-63
 title: Pool MCP context sessions and share one McpContextProvider instance
-status: todo
+status: in-progress
 priority: medium
 labels: [performance, mcp]
 created: 2026-12-07T17:20:36Z
-updated: 2026-12-07T17:20:36Z
+updated: 2026-12-07T17:53:05Z
 ---
 
 `McpContextProvider` in `src/mcp-context.ts` currently has heavy per-call and startup overhead:
