@@ -1,11 +1,11 @@
 ---
 id: SDB-64
 title: Fix git_inspect history-dump failures on large repos, buffer concatenation, and Pi tool-schema bloat
-status: in-progress
+status: done
 priority: medium
 labels: [performance, brokered]
 created: 2026-12-07T17:22:04Z
-updated: 2026-12-07T18:09:49Z
+updated: 2026-12-07T18:11:56Z
 ---
 
 Brokered Git tooling and Pi tool registration currently degrade on medium/large repositories and burn unnecessary system-prompt tokens on every turn:
