@@ -1,11 +1,11 @@
 ---
 id: SDB-69
 title: Kill full child process trees and bound CLI JSONL stdout buffering
-status: in-progress
+status: done
 priority: high
 labels: [reliability, security]
 created: 2026-12-07T17:22:06Z
-updated: 2026-12-07T17:50:00Z
+updated: 2026-12-07T17:50:46Z
 ---
 
 Subprocess management in `src/cli-process.ts` and `src/brokered-commands.ts` has three process-lifecycle and memory-safety bugs:
