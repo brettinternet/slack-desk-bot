@@ -5,7 +5,7 @@ status: in-progress
 priority: high
 labels: [security, config]
 created: 2026-12-07T17:20:34Z
-updated: 2026-12-07T17:45:00Z
+updated: 2026-12-07T17:52:08Z
 ---
 
 Three configuration and deployment safety checks are either doctor-only, incomplete, or execute configuration as shell code:
@@ -25,8 +25,13 @@ Scope:
 
 ## Acceptance criteria
 
-- [ ] startApplication() fails closed if SLACK_AGENT_CWD contains $HOME, backend credential dirs, default ~/.config/gh (when GitHub is enabled), socket dir, or service.env.
-- [ ] loadConfig() rejects malformed Slack token prefixes and invalid SLACK_ALLOWED_USER_IDS entries, and doctor checks port availability against config.healthHost.
-- [ ] SENSITIVE_PATH_RULES blocks gh/hosts.yml, service.env, .git-credentials, .kube/config, .pgpass, .my.cnf, .terraform.d, *.tfstate, *.p8, *.jks, and *.keystore across Pi, Seatbelt, and Claude rules.
-- [ ] launchAgentPlist() does not invoke /bin/zsh -lc or shell-source service.env; characters like $(...) or backticks in SLACK_AGENT_INSTRUCTIONS are loaded literally without shell evaluation.
-- [ ] Updated unit tests in config, doctor, sensitive-paths, and config-documents pass with task check and task test.
+- [x] startApplication() fails closed if SLACK_AGENT_CWD contains $HOME, backend credential dirs, default ~/.config/gh (when GitHub is enabled), socket dir, or service.env.
+      Evidence: startApplication() calls shared workspaceCredentialOverlap() before backend readiness/resource creation, failing closed on /Users/brett, backend credential dirs, default ~/.config/gh (when GitHub is enabled), socket dir, and service.env (verified by test/application.test.ts and test/doctor.test.ts).
+- [x] loadConfig() rejects malformed Slack token prefixes and invalid SLACK_ALLOWED_USER_IDS entries, and doctor checks port availability against config.healthHost.
+      Evidence: loadConfig() rejects malformed SLACK_BOT_TOKEN (xoxb-), SLACK_APP_TOKEN (xapp-), and invalid SLACK_ALLOWED_USER_IDS (^[UW][A-Z0-9]+$); runDoctor() and isPortAvailable()/probeRunningHealthServer() check config.healthHost (verified by test/config.test.ts and test/doctor.test.ts).
+- [x] SENSITIVE_PATH_RULES blocks gh/hosts.yml, service.env, .git-credentials, .kube/config, .pgpass, .my.cnf, .terraform.d, *.tfstate, *.p8, *.jks, and *.keystore across Pi, Seatbelt, and Claude rules.
+      Evidence: SENSITIVE_PATH_RULES blocks .config/gh, gh/hosts.yml, service.env, .git-credentials, .kube/config, .pgpass, .my.cnf, .terraform.d, *.tfstate, *.p8, *.jks, and *.keystore consistently across Pi, Seatbelt, and Claude formatters (verified by test/sensitive-paths.test.ts and test/seatbelt.test.ts).
+- [x] launchAgentPlist() does not invoke /bin/zsh -lc or shell-source service.env; characters like $(...) or backticks in SLACK_AGENT_INSTRUCTIONS are loaded literally without shell evaluation.
+      Evidence: launchAgentPlist() invokes scripts/launch-agent.ts via mise exec bun without /bin/zsh -lc or shell sourcing, configures StandardOutPath/StandardErrorPath, and loads service.env literally so $(...), backticks, and $VAR in SLACK_AGENT_INSTRUCTIONS are not evaluated (verified by test/config-documents.test.ts).
+- [x] Updated unit tests in config, doctor, sensitive-paths, and config-documents pass with task check and task test.
+      Evidence: task check (tsc --noEmit, prettier --check, test/config-documents.test.ts), task check:staged, and task test (466/466 tests across 33 files) all pass on commit 01282250572c607392b80c274d598e801fe4f348.
