@@ -5,7 +5,7 @@ status: in-progress
 priority: urgent
 labels: [security, pi]
 created: 2026-12-07T17:19:11Z
-updated: 2026-12-07T17:49:00Z
+updated: 2026-12-07T17:59:41Z
 ---
 
 Pi's workspace policy in `src/workspace-policy.ts` relies on post-hoc output filtering and incomplete path mirroring, leaving four concrete bypasses:
@@ -26,8 +26,13 @@ Scope:
 
 ## Acceptance criteria
 
-- [ ] grep and find exclude sensitive paths before reading and never emit a distinct oracle message distinguishing a match in a sensitive file from no matches.
-- [ ] filterSensitiveToolOutput (and wrapped grep/find/ls operations) block symlinks inside the workspace that resolve outside the workspace.
-- [ ] Sensitive filenames starting with '[' or 'No ' or containing ':1: ' / '-1- ' are blocked across grep, find, and ls.
-- [ ] Paths matching Pi's macOS resolveReadPathAsync fallback variants (AM/PM space, NFD, curly quote) cannot read sensitive files or out-of-workspace symlinks.
-- [ ] Regression tests in test/workspace-policy.test.ts and test/pi-backend.test.ts pass alongside task check and task test.
+- [x] grep and find exclude sensitive paths before reading and never emit a distinct oracle message distinguishing a match in a sensitive file from no matches.
+      Evidence: Commit d983ce0: wrapped grep/find in src/workspace-policy.ts pass sensitivePathGlobs() exclusions after user globs (including partial suffix exclusions for subpaths like .aws) so rg/fd never open sensitive files, and return indistinguishable 'No matches found' / 'No files found matching pattern' output. Verified by chmod 000 .env.unreadable and glob: '.env' tests in test/workspace-policy.test.ts and test/pi-backend.test.ts.
+- [x] filterSensitiveToolOutput (and wrapped grep/find/ls operations) block symlinks inside the workspace that resolve outside the workspace.
+      Evidence: Commit d983ce0: filterSensitiveToolOutput and wrapped grep/find/ls operations check isAllowedWorkspacePath (isPathInWorkspace && !isSensitiveWorkspacePath) on canonicalized paths, blocking workspace symlinks resolving outside the workspace. Verified in test/workspace-policy.test.ts and test/pi-backend.test.ts.
+- [x] Sensitive filenames starting with '[' or 'No ' or containing ':1: ' / '-1- ' are blocked across grep, find, and ls.
+      Evidence: Commit d983ce0: filterSensitiveToolOutput removes prefix-based '[' and 'No ' skipping (stripping only exact trailing Pi notices) and checks all grep delimiter candidate prefixes against the filesystem/policy; wrapped grep/find/ls check exact paths before formatting. Verified for '[secret].key', 'No secrets.pem', 'a:1: b.key', and 'a-1- b.pem' across grep, find, and ls in test/workspace-policy.test.ts and test/pi-backend.test.ts.
+- [x] Paths matching Pi's macOS resolveReadPathAsync fallback variants (AM/PM space, NFD, curly quote) cannot read sensitive files or out-of-workspace symlinks.
+      Evidence: Commit d983ce0: src/workspace-policy.ts mirrors all four Pi resolveReadPathAsync macOS fallback variants (AM/PM narrow no-break space, NFD, curly apostrophe, NFD+curly) in isPathInWorkspace/isSensitiveWorkspacePath and enforces assertAllowedWorkspacePath inside wrapped read operations immediately before open. Verified for all four variants against sensitive targets and out-of-workspace symlinks in test/workspace-policy.test.ts and test/pi-backend.test.ts.
+- [x] Regression tests in test/workspace-policy.test.ts and test/pi-backend.test.ts pass alongside task check and task test.
+      Evidence: Commit d983ce0: bun test test/workspace-policy.test.ts (13 pass), bun test test/pi-backend.test.ts (32 pass), task check:staged, task check (tsc --noEmit + prettier), and task test (451 pass, 0 fail across 33 files) all pass.

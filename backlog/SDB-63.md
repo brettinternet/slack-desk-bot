@@ -5,7 +5,7 @@ status: in-progress
 priority: medium
 labels: [performance, mcp]
 created: 2026-12-07T17:20:36Z
-updated: 2026-12-07T17:53:05Z
+updated: 2026-12-07T18:00:07Z
 ---
 
 `McpContextProvider` in `src/mcp-context.ts` currently has heavy per-call and startup overhead:
@@ -23,7 +23,8 @@ Scope:
 
 ## Acceptance criteria
 
-- [ ] startApplication() constructs at most one McpContextProvider and reuses its discovered catalog across readiness check, PiBackend, and Linear automations.
+- [x] startApplication() constructs at most one McpContextProvider and reuses its discovered catalog across readiness check, PiBackend, and Linear automations.
+      Evidence: startApplication() creates at most one McpContextProvider and passes it to BACKENDS.checkReady, PiBackend via createBackend/defaultBackend, and linearIssueSource (src/application.ts, src/backend-table.ts); verified by test/application.test.ts.
 - [ ] Consecutive MCP tool calls against the same server reuse the existing Streamable HTTP client session instead of running connect/initialize/close per call, and recover cleanly after an idle close or broken connection.
 - [ ] Token file reading does not synchronously block on every tool invocation, and pooled MCP clients are closed cleanly during application shutdown.
 - [ ] Unit tests in test/mcp-context.test.ts and test/application.test.ts verify session reuse, reconnect, and shutdown cleanup, and task check + task test pass.
