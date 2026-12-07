@@ -152,8 +152,8 @@ function rootAndNested(path: string): string[] {
   return [path, `**/${path}`];
 }
 
-/** Claude Code Read permission globs for the shared sensitive path table. */
-export function claudeSensitiveReadPermissions(): string[] {
+/** Case-insensitive glob patterns matching every sensitive path rule. */
+export function sensitivePathGlobs(searchRelativePath?: string): string[] {
   const globs = SENSITIVE_PATH_RULES.flatMap((rule): string[] => {
     switch (rule.kind) {
       case "directory": {
@@ -175,5 +175,33 @@ export function claudeSensitiveReadPermissions(): string[] {
       }
     }
   });
-  return [...new Set(globs)].map((glob) => `Read(${glob})`);
+
+  if (searchRelativePath) {
+    const searchParts = normalizedParts(searchRelativePath);
+    if (searchParts.length > 0) {
+      for (const rule of SENSITIVE_PATH_RULES) {
+        if (rule.kind !== "directory" && rule.kind !== "path-suffix") continue;
+        const ruleParts = normalizedParts(rule.path);
+        if (ruleParts.length < 2) continue;
+        for (let prefixLen = 1; prefixLen < ruleParts.length; prefixLen++) {
+          if (searchParts.length < prefixLen) continue;
+          const tail = searchParts.slice(-prefixLen);
+          if (tail.every((part, idx) => part === ruleParts[idx])) {
+            const remaining = caseInsensitiveGlob(ruleParts.slice(prefixLen).join("/"));
+            globs.push(`/${remaining}`);
+            if (rule.kind === "directory") {
+              globs.push(`/${remaining}/**`);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return [...new Set(globs)];
+}
+
+/** Claude Code Read permission globs for the shared sensitive path table. */
+export function claudeSensitiveReadPermissions(): string[] {
+  return sensitivePathGlobs().map((glob) => `Read(${glob})`);
 }

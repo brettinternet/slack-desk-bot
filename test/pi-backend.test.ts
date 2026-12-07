@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -309,6 +309,7 @@ describe("Pi configuration", () => {
         "<inline:slack-workspace-policy>",
       ]);
       const policy = extensions[0]!;
+      expect([...policy.tools.keys()]).toEqual([]);
       const toolCallHandler = policy.handlers.get("tool_call")?.[0];
       expect(toolCallHandler).toBeDefined();
       const blocked = await toolCallHandler!(
@@ -319,6 +320,52 @@ describe("Pi configuration", () => {
     } finally {
       rmSync(workspace, { recursive: true, force: true });
     }
+  });
+
+  test("registers hardened workspace read/grep/find/ls tools that block secrets, symlinks, and fallback variants", async () => {
+    const workspace = mkdtempSync(join(tmpdir(), "slack-agent-pi-tools-"));
+    const outside = mkdtempSync(join(tmpdir(), "slack-agent-pi-outside-"));
+    temporaryDirectories.push(workspace, outside);
+
+    writeFileSync(join(workspace, ".env"), "SECRET_VAL=42\n");
+    writeFileSync(join(workspace, "[secret].key"), "KEY_VAL=99\n");
+    writeFileSync(join(workspace, "public.txt"), "hello\n");
+    writeFileSync(join(outside, "external.txt"), "EXTERNAL=1\n");
+    symlinkSync(join(outside, "external.txt"), join(workspace, "leak.txt"));
+    symlinkSync(join(outside, "external.txt"), join(workspace, "Screenshot 1\u202FAM.txt"));
+
+    const { resourceLoader } = createPiResources(workspace);
+    await resourceLoader.reload();
+    const policy = resourceLoader
+      .getExtensions()
+      .extensions.find((extension) => extension.path === "<inline:slack-workspace-policy>");
+    expect(policy).toBeDefined();
+    expect([...policy!.tools.keys()].sort()).toEqual(["find", "grep", "ls", "read"]);
+
+    const ctx = { cwd: workspace } as never;
+    const grepTool = policy!.tools.get("grep")!.definition;
+    const findTool = policy!.tools.get("find")!.definition;
+    const lsTool = policy!.tools.get("ls")!.definition;
+    const readTool = policy!.tools.get("read")!.definition;
+
+    const grepSecret = await grepTool.execute(
+      "1",
+      { pattern: "SECRET_VAL", glob: ".env" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect((grepSecret.content[0] as { text: string }).text).toBe("No matches found");
+
+    const findAll = await findTool.execute("2", { pattern: "*" }, undefined, undefined, ctx);
+    expect((findAll.content[0] as { text: string }).text).toBe("public.txt");
+
+    const lsRoot = await lsTool.execute("3", {}, undefined, undefined, ctx);
+    expect((lsRoot.content[0] as { text: string }).text).toBe("public.txt");
+
+    await expect(
+      readTool.execute("4", { path: "Screenshot 1 AM.txt" }, undefined, undefined, ctx),
+    ).rejects.toThrow("outside the configured workspace");
   });
 });
 
