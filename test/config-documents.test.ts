@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { loadConfig } from "../src/config.ts";
 import { launchAgentPlist } from "../scripts/install-launch-agent.ts";
+import { loadServiceEnv, parseEnvFile } from "../scripts/launch-agent.ts";
 
 async function yaml(path: string): Promise<Record<string, any>> {
   return Bun.YAML.parse(await readFile(path, "utf8")) as Record<string, any>;
@@ -149,17 +153,67 @@ describe("configuration documents", () => {
     });
   });
 
-  test("macOS service definition starts Hum at login without embedding secrets", () => {
+  test("macOS service definition starts Hum without a login shell or embedded secrets", () => {
     const plist = launchAgentPlist(
       "/Users/example/Slack Desk Bot",
       "/Users/example/.local/bin/mise",
       "/Users/example/.config/slack-desk-bot/service.env",
+      "/Users/example/Library/Logs/SlackDeskBot",
     );
     expect(plist).toContain("<key>RunAtLoad</key><true/>");
     expect(plist).toContain("<key>KeepAlive</key>");
-    expect(plist).toContain("hum --project");
+    expect(plist).toContain("<string>/Users/example/.local/bin/mise</string>");
+    expect(plist).toContain("scripts/launch-agent.ts");
     expect(plist).toContain("service.env");
+    expect(plist).toContain(
+      "<key>StandardOutPath</key><string>/Users/example/Library/Logs/SlackDeskBot/launchd.out.log</string>",
+    );
+    expect(plist).toContain(
+      "<key>StandardErrorPath</key><string>/Users/example/Library/Logs/SlackDeskBot/launchd.err.log</string>",
+    );
+    expect(plist).not.toContain("/bin/zsh");
+    expect(plist).not.toContain("-lc");
+    expect(plist).not.toContain("source ");
     expect(plist).not.toContain("xoxb-");
+  });
+
+  test("LaunchAgent env loader loads shell metacharacters literally without evaluation", async () => {
+    const root = mkdtempSync(join(tmpdir(), "slack-desk-launch-env-"));
+    const marker = join(root, "should-not-exist");
+    const envFile = join(root, "service.env");
+    const rawInstructions = `Use $(touch ${marker}) and \`touch ${marker}\`; keep $HOME literal`;
+
+    try {
+      writeFileSync(
+        envFile,
+        [
+          "# Service configuration",
+          "",
+          "SLACK_BOT_TOKEN=xoxb-test",
+          "export SLACK_APP_TOKEN='xapp-test'",
+          `SLACK_AGENT_INSTRUCTIONS=${rawInstructions}`,
+          `QUOTED_DOUBLE="literal $(id) and \`uname\` and $HOME\\nline2"`,
+          `QUOTED_SINGLE='literal $(id) and \`uname\` and $HOME'`,
+        ].join("\n"),
+      );
+
+      const loaded = await loadServiceEnv(envFile, { EXISTING: "keep" });
+      expect(loaded.EXISTING).toBe("keep");
+      expect(loaded.SLACK_BOT_TOKEN).toBe("xoxb-test");
+      expect(loaded.SLACK_APP_TOKEN).toBe("xapp-test");
+      expect(loaded.SLACK_AGENT_INSTRUCTIONS).toBe(rawInstructions);
+      expect(loaded.QUOTED_DOUBLE).toBe("literal $(id) and `uname` and $HOME\nline2");
+      expect(loaded.QUOTED_SINGLE).toBe("literal $(id) and `uname` and $HOME");
+      expect(await Bun.file(marker).exists()).toBe(false);
+
+      expect(() => parseEnvFile("BAD LINE WITHOUT EQUALS")).toThrow("Invalid entry on line 1");
+      expect(() => parseEnvFile('SECRET="unterminated-secret')).toThrow(
+        "Unterminated double quote",
+      );
+      expect(() => parseEnvFile('SECRET="unterminated-secret')).not.toThrow("unterminated-secret");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test("example environment contains every production requirement and remains loadable", async () => {

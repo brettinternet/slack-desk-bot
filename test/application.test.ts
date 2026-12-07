@@ -1,5 +1,5 @@
 import { describe, expect, mock, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import type { AutomationService } from "../src/automations.ts";
 import type { AbuseGate } from "../src/abuse-gate.ts";
@@ -305,6 +305,74 @@ describe("application startup", () => {
     expect(piReady).not.toHaveBeenCalled();
     expect(codexReady).not.toHaveBeenCalled();
     await application.stop();
+  });
+
+  test("fails closed before creating runtime resources when SLACK_AGENT_CWD overlaps credentials or state", async () => {
+    const root = mkdtempSync(join(tmpdir(), "slack-desk-app-isolation-"));
+    const fakeHome = join(root, "home");
+    const agentDirectory = join(root, "pi-agent");
+    const safeWorkspace = join(root, "workspace");
+    const codexDir = join(fakeHome, ".codex");
+    const ghDir = join(fakeHome, ".config", "gh");
+    const serviceEnvDir = join(fakeHome, ".config", "slack-desk-bot");
+    for (const dir of [fakeHome, agentDirectory, safeWorkspace, codexDir, ghDir, serviceEnvDir]) {
+      mkdirSync(dir, { recursive: true });
+    }
+
+    const cases: Array<[string, Partial<Config>]> = [
+      ["the user home directory", { workspace: fakeHome }],
+      ["the Codex credential directory", { workspace: codexDir }],
+      [
+        "the default GitHub CLI config directory",
+        { workspace: ghDir, github: { repos: ["org/repo"] } },
+      ],
+      [
+        "the local control socket directory",
+        { workspace: safeWorkspace, socketPath: join(safeWorkspace, "run", "control.sock") },
+      ],
+      ["the service environment file", { workspace: serviceEnvDir }],
+    ];
+
+    try {
+      for (const [label, overrides] of cases) {
+        const piReady = mock(async () => "Pi ready");
+        const createBackend = mock(() => backend());
+        const createSlackAgent = mock(() => ({ start: async () => {}, stop: async () => {} }));
+        await expect(
+          startApplication(
+            { ...config(), ...overrides },
+            {
+              homeDirectory: fakeHome,
+              agentDirectory,
+              environment: {},
+              piReady,
+              createBackend,
+              createSlackAgent,
+            },
+          ),
+        ).rejects.toThrow(`SLACK_AGENT_CWD contains ${label}`);
+        expect(piReady).not.toHaveBeenCalled();
+        expect(createBackend).not.toHaveBeenCalled();
+        expect(createSlackAgent).not.toHaveBeenCalled();
+      }
+
+      // Default ~/.config/gh is only treated as a credential overlap when GitHub is enabled.
+      const allowed = await startApplication(
+        { ...config(), workspace: ghDir, github: undefined },
+        {
+          homeDirectory: fakeHome,
+          agentDirectory,
+          environment: {},
+          piReady: async () => "Pi ready",
+          createBackend: () => backend(),
+          createSlackAgent: () => ({ start: async () => {}, stop: async () => {} }),
+          createLocalControl: () => ({ start: async () => {}, stop: async () => {} }),
+        },
+      );
+      await allowed.stop();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test("fails before creating runtime resources when Pi is not ready", async () => {

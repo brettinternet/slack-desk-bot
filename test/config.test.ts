@@ -266,6 +266,23 @@ describe("loadConfig", () => {
     }
   });
 
+  test("rejects malformed Slack token prefixes and invalid SLACK_ALLOWED_USER_IDS entries", () => {
+    expect(() => loadConfig({ ...valid, SLACK_BOT_TOKEN: "xoxp-wrong-prefix" })).toThrow(
+      "SLACK_BOT_TOKEN must start with xoxb-",
+    );
+    expect(() => loadConfig({ ...valid, SLACK_APP_TOKEN: "xoxb-wrong-prefix" })).toThrow(
+      "SLACK_APP_TOKEN must start with xapp-",
+    );
+    for (const invalidUsers of ["u0123", "B0123", "@alice", "U_TEST", "U0123,bad-id"]) {
+      expect(() => loadConfig({ ...valid, SLACK_ALLOWED_USER_IDS: invalidUsers })).toThrow(
+        "SLACK_ALLOWED_USER_IDS contains an invalid Slack member ID",
+      );
+    }
+    expect(
+      loadConfig({ ...valid, SLACK_ALLOWED_USER_IDS: "U0123,W0456ABC" }).allowedUserIds,
+    ).toEqual(new Set(["U0123", "W0456ABC"]));
+  });
+
   test("rejects missing settings, invalid modes, paths, and limits", () => {
     expect(() => loadConfig({ ...valid, SLACK_BOT_TOKEN: "" })).toThrow("SLACK_BOT_TOKEN");
     expect(() => loadConfig({ ...valid, SLACK_ALLOWED_USER_IDS: "" })).toThrow(

@@ -5,7 +5,7 @@ import { access, lstat, mkdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { promisify } from "node:util";
 import { createConnection, createServer } from "node:net";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   getAgentDir,
   ModelRuntime,
@@ -66,8 +66,8 @@ interface SlackAuthentication {
 interface DoctorDependencies {
   slackAuth?: (token: string) => Promise<SlackAuthentication>;
   slackCatchUpAccess?: (token: string) => Promise<void>;
-  portAvailable?: (port: number) => Promise<boolean>;
-  runningHealthStatus?: (port: number) => Promise<ReadinessStatus | undefined>;
+  portAvailable?: (port: number, host: string) => Promise<boolean>;
+  runningHealthStatus?: (port: number, host: string) => Promise<ReadinessStatus | undefined>;
   socketAvailable?: (path: string) => Promise<boolean>;
   runningLocalSocket?: (path: string) => Promise<boolean>;
   piReady?: (workspace: string) => Promise<string>;
@@ -126,14 +126,19 @@ async function workspaceContains(workspace: string, protectedPath: string): Prom
     await canonicalPotentialPath(workspace),
     await canonicalPotentialPath(protectedPath),
   );
-  return nested === "" || (!nested.startsWith("..") && !isAbsolute(nested));
+  return (
+    nested === "" || (nested !== ".." && !nested.startsWith(`..${sep}`) && !isAbsolute(nested))
+  );
 }
 
-async function workspaceCredentialOverlap(
+export async function workspaceCredentialOverlap(
   config: Config,
   homeDirectory = homedir(),
   agentDirectory = getAgentDir(),
+  environment: NodeJS.ProcessEnv = process.env,
 ): Promise<string | undefined> {
+  const ghConfigDir = environment.GH_CONFIG_DIR?.trim();
+  const xdgConfigHome = environment.XDG_CONFIG_HOME?.trim();
   const protectedPaths: Array<[string, string]> = [
     ["the user home directory", homeDirectory],
     ["the Pi agent directory", agentDirectory],
@@ -141,6 +146,20 @@ async function workspaceCredentialOverlap(
     ["the Claude credential directory", join(homeDirectory, ".claude")],
     ["the default Pi agent directory", join(homeDirectory, ".pi", "agent")],
     ["the macOS keychain directory", join(homeDirectory, "Library", "Keychains")],
+    ...(config.github
+      ? [
+          ...(ghConfigDir ? ([["GH_CONFIG_DIR", ghConfigDir]] as Array<[string, string]>) : []),
+          ...(xdgConfigHome
+            ? ([["the GitHub CLI config directory", join(xdgConfigHome, "gh")]] as Array<
+                [string, string]
+              >)
+            : []),
+          ["the default GitHub CLI config directory", join(homeDirectory, ".config", "gh")] as [
+            string,
+            string,
+          ],
+        ]
+      : []),
     ...Object.values(BACKENDS).flatMap((backend): Array<[string, string]> => [
       [backend.storageSetting, backend.sessionHome(config)],
       ...(backend.serviceDir
@@ -198,7 +217,7 @@ export async function isLocalSocketAvailable(path: string): Promise<boolean> {
   });
 }
 
-export async function isPortAvailable(port: number): Promise<boolean> {
+export async function isPortAvailable(port: number, host = "127.0.0.1"): Promise<boolean> {
   return new Promise((resolve, reject) => {
     const server = createServer();
     server.unref();
@@ -206,7 +225,7 @@ export async function isPortAvailable(port: number): Promise<boolean> {
       if (error.code === "EADDRINUSE" || error.code === "EACCES") resolve(false);
       else reject(error);
     });
-    server.listen({ host: "127.0.0.1", port, exclusive: true }, () => {
+    server.listen({ host, port, exclusive: true }, () => {
       server.close((error) => (error ? reject(error) : resolve(true)));
     });
   });
@@ -242,9 +261,18 @@ function parseHealthSnapshotStatus(body: unknown): ReadinessStatus | undefined {
   return snapshot.status;
 }
 
-export async function probeRunningHealthServer(port: number): Promise<ReadinessStatus | undefined> {
+function healthProbeHost(host: string): string {
+  if (host === "0.0.0.0") return "127.0.0.1";
+  if (host === "::") return "[::1]";
+  return host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+}
+
+export async function probeRunningHealthServer(
+  port: number,
+  host = "127.0.0.1",
+): Promise<ReadinessStatus | undefined> {
   try {
-    const response = await fetch(`http://127.0.0.1:${port}/readyz`, {
+    const response = await fetch(`http://${healthProbeHost(host)}:${port}/readyz`, {
       signal: AbortSignal.timeout(1_000),
     });
     if (response.status !== 200 && response.status !== 503) return undefined;
@@ -593,6 +621,7 @@ export async function runDoctor(
       config,
       dependencies.homeDirectory,
       dependencies.agentDirectory,
+      environment,
     );
     diagnostic(
       diagnostics,
@@ -640,7 +669,10 @@ export async function runDoctor(
   }
 
   try {
-    const available = await (dependencies.portAvailable ?? isPortAvailable)(config.healthPort);
+    const available = await (dependencies.portAvailable ?? isPortAvailable)(
+      config.healthPort,
+      config.healthHost,
+    );
     if (available) {
       diagnostic(
         diagnostics,
@@ -651,6 +683,7 @@ export async function runDoctor(
     } else {
       const runningStatus = await (dependencies.runningHealthStatus ?? probeRunningHealthServer)(
         config.healthPort,
+        config.healthHost,
       );
       if (runningStatus) {
         diagnostic(

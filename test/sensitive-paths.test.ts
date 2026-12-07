@@ -63,6 +63,32 @@ const sensitivePaths = [
   "id_ecdsa",
   "id_ed25519",
   "ID_ED25519",
+  "gh/hosts.yml",
+  "GH/Hosts.YML",
+  ".config/gh/hosts.yml",
+  ".config/gh/config.yml",
+  ".Config/GH/config.yml",
+  "service.env",
+  "Service.ENV",
+  "nested/service.env",
+  ".git-credentials",
+  ".GIT-CREDENTIALS",
+  ".kube/config",
+  "nested/.KUBE/Config",
+  ".pgpass",
+  ".PGPASS",
+  ".my.cnf",
+  ".MY.CNF",
+  ".terraform.d/credentials.tfrc.json",
+  "infra/.Terraform.D/plugins",
+  "terraform.tfstate",
+  "infra/Prod.TFSTATE",
+  "AuthKey.p8",
+  "keys/apple.P8",
+  "truststore.jks",
+  "certs/App.JKS",
+  "release.keystore",
+  "android/Upload.KEYSTORE",
 ];
 
 const publicPaths = [
@@ -78,6 +104,9 @@ const publicPaths = [
   "credentials.ts",
   ".gitignore",
   ".github/workflows/ci.yaml",
+  "hosts.yml",
+  "docs/service.env.md",
+  "terraform.tfstate.example.ts",
 ];
 
 function claudeDenies(path: string): boolean {

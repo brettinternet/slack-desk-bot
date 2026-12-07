@@ -13,7 +13,12 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { homedir } from "node:os";
 import type { Config } from "./config.ts";
 import { ConversationCoordinator } from "./conversation-coordinator.ts";
-import { checkClaudeReadiness, checkCodexReadiness, checkPiReadiness } from "./doctor.ts";
+import {
+  checkClaudeReadiness,
+  checkCodexReadiness,
+  checkPiReadiness,
+  workspaceCredentialOverlap,
+} from "./doctor.ts";
 import { HealthState, startHealthServer } from "./health.ts";
 import { LocalControlServer } from "./local-control.ts";
 import { LOCAL_OPERATOR_ID } from "./local-protocol.ts";
@@ -59,6 +64,9 @@ interface ApplicationDependencies {
   codexReady?: (config: Config) => Promise<string>;
   claudeReady?: (config: Config) => Promise<string>;
   githubReady?: () => Promise<string>;
+  homeDirectory?: string;
+  agentDirectory?: string;
+  environment?: NodeJS.ProcessEnv;
   createBackend?: (config: Config) => RuntimeBackend;
   createSlackAgent?: (options: {
     config: Config;
@@ -148,6 +156,18 @@ export async function startApplication(
     max_concurrent: config.queueLimits.maxConcurrentConversations,
     configured_max_concurrent: config.configuredMaxConcurrentConversations,
   });
+
+  const overlap = await workspaceCredentialOverlap(
+    config,
+    dependencies.homeDirectory,
+    dependencies.agentDirectory,
+    dependencies.environment,
+  );
+  if (overlap) {
+    throw new Error(
+      `SLACK_AGENT_CWD contains ${overlap}; choose a workspace that cannot expose service credentials`,
+    );
+  }
 
   await BACKENDS[config.agentBackend].checkReady(config, {
     pi: dependencies.piReady ?? checkPiReadiness,

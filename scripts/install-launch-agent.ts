@@ -13,26 +13,35 @@ function xml(value: string): string {
     .replaceAll("'", "&apos;");
 }
 
-function shell(value: string): string {
-  return `'${value.replaceAll("'", `'"'"'`)}'`;
-}
-
 export function launchAgentPlist(
   repository: string,
   mise: string,
   environmentFile: string,
+  logDirectory = join(homedir(), "Library", "Logs", "SlackDeskBot"),
 ): string {
-  const command =
-    `set -a; source ${shell(environmentFile)}; set +a; ` +
-    `exec ${shell(mise)} exec -- hum --project ${shell(repository)} up`;
+  const entry = join(repository, "scripts", "launch-agent.ts");
+  const stdoutLog = join(logDirectory, "launchd.out.log");
+  const stderrLog = join(logDirectory, "launchd.err.log");
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key><string>${LABEL}</string>
   <key>ProgramArguments</key>
-  <array><string>/bin/zsh</string><string>-lc</string><string>${xml(command)}</string></array>
+  <array>
+    <string>${xml(mise)}</string>
+    <string>exec</string>
+    <string>bun</string>
+    <string>--</string>
+    <string>bun</string>
+    <string>${xml(entry)}</string>
+    <string>${xml(environmentFile)}</string>
+    <string>${xml(mise)}</string>
+    <string>${xml(repository)}</string>
+  </array>
   <key>WorkingDirectory</key><string>${xml(repository)}</string>
+  <key>StandardOutPath</key><string>${xml(stdoutLog)}</string>
+  <key>StandardErrorPath</key><string>${xml(stderrLog)}</string>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
   <key>ThrottleInterval</key><integer>10</integer>
@@ -60,10 +69,12 @@ export async function installLaunchAgent(): Promise<string> {
     throw new Error(`Protect service credentials first: chmod 600 ${environmentFile}`);
   }
 
+  const logDirectory = join(homedir(), "Library", "Logs", "SlackDeskBot");
   const agentsDirectory = join(homedir(), "Library", "LaunchAgents");
   const plist = join(agentsDirectory, `${LABEL}.plist`);
+  await mkdir(logDirectory, { recursive: true, mode: 0o700 });
   await mkdir(agentsDirectory, { recursive: true });
-  await Bun.write(plist, launchAgentPlist(repository, mise, environmentFile));
+  await Bun.write(plist, launchAgentPlist(repository, mise, environmentFile, logDirectory));
   await chmod(plist, 0o600);
 
   const domain = `gui/${process.getuid?.()}`;

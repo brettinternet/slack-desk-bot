@@ -8,6 +8,7 @@ import { loadConfig } from "../src/config.ts";
 import {
   checkClaudeReadiness,
   checkCodexReadiness,
+  isPortAvailable,
   probeRunningHealthServer,
   probeRunningLocalSocket,
   runDoctor,
@@ -60,7 +61,7 @@ describe("runDoctor", () => {
     );
     expect(checks.slackAuth).toHaveBeenCalledWith("xoxb-test-secret");
     expect(checks.slackCatchUpAccess).toHaveBeenCalledWith("xoxb-test-secret");
-    expect(checks.portAvailable).toHaveBeenCalledWith(3210);
+    expect(checks.portAvailable).toHaveBeenCalledWith(3210, "127.0.0.1");
     expect(checks.socketAvailable).toHaveBeenCalledTimes(1);
     expect(checks.piReady).toHaveBeenCalledWith(workspace);
     expect(result.diagnostics).toContainEqual({
@@ -180,6 +181,70 @@ describe("runDoctor", () => {
       }
     } finally {
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("checks default ~/.config/gh overlap when GitHub integration is enabled", async () => {
+    const root = mkdtempSync(join(tmpdir(), "slack-desk-doctor-gh-"));
+    const fakeHome = join(root, "home");
+    const ghDir = join(fakeHome, ".config", "gh");
+    mkdirSync(ghDir, { recursive: true });
+
+    try {
+      const enabled = await runDoctor(
+        { ...valid, SLACK_AGENT_CWD: ghDir, SLACK_GITHUB_REPOS: "work-org/repo" },
+        {
+          ...dependencies(),
+          homeDirectory: fakeHome,
+          agentDirectory: join(root, "agent"),
+          githubReady: async () => "gh ready",
+        },
+      );
+      expect(enabled.ok).toBe(false);
+      expect(enabled.diagnostics).toContainEqual({
+        status: "fail",
+        check: "Workspace credential isolation",
+        message: expect.stringContaining("GitHub CLI config directory"),
+      });
+
+      const disabled = await runDoctor(
+        { ...valid, SLACK_AGENT_CWD: ghDir },
+        { ...dependencies(), homeDirectory: fakeHome, agentDirectory: join(root, "agent") },
+      );
+      expect(disabled.ok).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("checks health port availability against config.healthHost", async () => {
+    const checks = dependencies();
+    checks.portAvailable.mockImplementation(async () => false);
+    checks.runningHealthStatus.mockImplementation(async () => "ready");
+
+    const result = await runDoctor(
+      { ...valid, SLACK_AGENT_HEALTH_HOST: "0.0.0.0", SLACK_AGENT_HEALTH_PORT: "4321" },
+      checks,
+    );
+
+    expect(result.ok).toBe(true);
+    expect(checks.portAvailable).toHaveBeenCalledWith(4321, "0.0.0.0");
+    expect(checks.runningHealthStatus).toHaveBeenCalledWith(4321, "0.0.0.0");
+
+    const server = createServer();
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen({ host: "127.0.0.1", port: 0 }, resolve);
+    });
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Test server has no TCP port");
+    try {
+      expect(await isPortAvailable(address.port, "127.0.0.1")).toBe(false);
+      expect(await isPortAvailable(0, "0.0.0.0")).toBe(true);
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve())),
+      );
     }
   });
 

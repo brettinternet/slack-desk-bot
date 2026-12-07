@@ -52,6 +52,8 @@ const DEFAULTS = {
   healthPort: 3_210,
 } as const;
 
+const MEMBER_ID_PATTERN = /^[UW][A-Z0-9]+$/;
+
 function required(environment: NodeJS.ProcessEnv, name: string): string {
   const value = environment[name]?.trim();
   if (!value) throw new Error(`${name} is required`);
@@ -134,8 +136,19 @@ export function loadConfig(environment: NodeJS.ProcessEnv = process.env): Config
   const socketPath =
     optional(environment, "SLACK_AGENT_SOCKET_PATH") ?? defaultSocketPath(environment);
 
+  if (!slackBotToken.startsWith("xoxb-")) {
+    throw new Error("SLACK_BOT_TOKEN must start with xoxb-");
+  }
+  if (!slackAppToken.startsWith("xapp-")) {
+    throw new Error("SLACK_APP_TOKEN must start with xapp-");
+  }
   if (allowedUserIds.size === 0) {
     throw new Error("SLACK_ALLOWED_USER_IDS must contain at least one user ID");
+  }
+  for (const userId of allowedUserIds) {
+    if (!MEMBER_ID_PATTERN.test(userId)) {
+      throw new Error(`SLACK_ALLOWED_USER_IDS contains an invalid Slack member ID: ${userId}`);
+    }
   }
   for (const operatorUserId of operatorUserIds) {
     if (!allowedUserIds.has(operatorUserId)) {
