@@ -6,7 +6,7 @@ priority: low
 labels: [architecture, product]
 blocked_by: [SDB-56, SDB-77]
 created: 2026-12-07T17:23:01Z
-updated: 2026-12-07T18:32:15Z
+updated: 2026-12-07T18:32:16Z
 ---
 
 Today thread history, direct messaging, schedules, watches, GitHub PR reviews, brokered commands, and MCP context are all Pi-only because they are wired through Pi's `InlineExtension` API (`src/pi-backend.ts`). Both Claude Code (`--strict-mcp-config`) and Codex natively speak MCP, and this repository already depends on `@modelcontextprotocol/sdk`.
@@ -25,5 +25,5 @@ Scope:
 
 - [x] An ephemeral, turn-scoped internal MCP bridge exposes requester-scoped tools to Claude Code (and Codex where supported) without granting access to control.sock or service credentials.
 - [x] Per-request limits (DM count, schedule/automation caps, requester identity, repo allowlist, research/tool budget counting) are enforced identically across Pi and bridged CLI backends.
-- [ ] macOS Seatbelt tests verify a bridged CLI can reach only its own turn-scoped capability endpoint and still cannot reach control.sock or other sessions' endpoints.
+- [x] macOS Seatbelt tests verify a bridged CLI can reach only its own turn-scoped capability endpoint and still cannot reach control.sock or other sessions' endpoints.
 - [ ] README.md capability matrix, doctor readiness checks, and integration tests reflect the supported backend parity, and task check + task test pass.
