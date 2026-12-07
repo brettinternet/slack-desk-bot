@@ -4,8 +4,10 @@ title: Eliminate Pi narration concatenation and summarize long channel replies o
 status: done
 priority: high
 labels: [performance, product]
+refs:
+    - "https://github.com/brettinternet/slack-desk-bot/commit/ea307a2dfd5aa53a6799ca57842e6259cb82ca7b"
 created: 2026-12-07T17:22:05Z
-updated: 2026-12-07T17:38:14Z
+updated: 2026-12-07T17:53:21Z
 ---
 
 Two interacting behaviors inflate latency, token spend, and session context pollution on shared-channel replies:

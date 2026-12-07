@@ -4,8 +4,10 @@ title: Enforce startup credential-isolation checks, expand sensitive path rules,
 status: done
 priority: high
 labels: [security, config]
+refs:
+    - "https://github.com/brettinternet/slack-desk-bot/commit/cc267c5cc921a72d9d6fe3be2fd6029ceca7f7af"
 created: 2026-12-07T17:20:34Z
-updated: 2026-12-07T17:52:42Z
+updated: 2026-12-07T17:53:32Z
 ---
 
 Three configuration and deployment safety checks are either doctor-only, incomplete, or execute configuration as shell code:

@@ -4,8 +4,10 @@ title: Fix Slack catch-up missed-message bugs, thread reply heuristics, and DM d
 status: done
 priority: high
 labels: [reliability, slack]
+refs:
+    - "https://github.com/brettinternet/slack-desk-bot/commit/2f1fe146afadc3ea42385bc66a6b629d636d4a09"
 created: 2026-12-07T17:22:07Z
-updated: 2026-12-07T17:47:23Z
+updated: 2026-12-07T17:53:28Z
 ---
 
 Several edge cases in Slack event handling, catch-up reconciliation, and Pi session listing cause dropped messages, false auto-replies, or silent auth failures:

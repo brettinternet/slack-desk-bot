@@ -5,8 +5,10 @@ status: done
 priority: medium
 labels: [performance, reliability]
 blocked_by: [SDB-61]
+refs:
+    - "https://github.com/brettinternet/slack-desk-bot/commit/eb3130d8c10b5dc9004c6d96dc6e4c45be778a93"
 created: 2026-12-07T17:22:59Z
-updated: 2026-12-07T17:48:36Z
+updated: 2026-12-07T17:53:29Z
 ---
 
 `ScheduleService` and `AutomationService` have synchronous event-loop stalls, unbounded state growth, excessive disk writes, and shutdown timeouts:

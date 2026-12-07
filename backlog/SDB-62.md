@@ -4,8 +4,10 @@ title: Cache GitHub PR reads, eliminate redundant gh subprocesses, and fix proxy
 status: done
 priority: high
 labels: [performance, reliability, github]
+refs:
+    - "https://github.com/brettinternet/slack-desk-bot/commit/8de45e9a63642b4a79ff14c06efa0df77c8268bb"
 created: 2026-12-07T17:20:35Z
-updated: 2026-12-07T17:30:29Z
+updated: 2026-12-07T17:53:16Z
 ---
 
 GitHub PR reviews and watches have three high-impact efficiency, reliability, and capability defects:

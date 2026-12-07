@@ -5,8 +5,10 @@ status: done
 priority: high
 labels: [security, reliability]
 blocked_by: [SDB-61]
+refs:
+    - "https://github.com/brettinternet/slack-desk-bot/commit/428cc3f305d3d67b51bcd600c37502ad14b5ea01"
 created: 2026-12-07T17:22:59Z
-updated: 2026-12-07T17:39:08Z
+updated: 2026-12-07T17:53:22Z
 ---
 
 Two authorization and abuse-protection gaps allow removed/blocked users to keep messaging colleagues and let trivial formatting bypass or falsely trip `AbuseGate`:

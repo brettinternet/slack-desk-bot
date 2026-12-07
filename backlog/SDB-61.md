@@ -4,8 +4,10 @@ title: Unify durable state directory resolution and atomic JSON store helper
 status: done
 priority: high
 labels: [architecture, reliability]
+refs:
+    - "https://github.com/brettinternet/slack-desk-bot/commit/d41021924b1c7a99331c37e51257aaffaa19903b"
 created: 2026-12-07T17:20:34Z
-updated: 2026-12-07T17:32:22Z
+updated: 2026-12-07T17:53:18Z
 ---
 
 State persistence is currently duplicated across seven modules (`ConversationStore`, `ScheduleService`, `AutomationService`, `AbuseGate`, `EventDeduplicator`, `SlackCatchUpStore`, `ThreadReplyStore`) with inconsistent durability and failure handling:

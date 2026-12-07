@@ -4,8 +4,10 @@ title: Kill full child process trees and bound CLI JSONL stdout buffering
 status: done
 priority: high
 labels: [reliability, security]
+refs:
+    - "https://github.com/brettinternet/slack-desk-bot/commit/460a6033f19c4418ab3beb965619ebc0607b886b"
 created: 2026-12-07T17:22:06Z
-updated: 2026-12-07T17:50:46Z
+updated: 2026-12-07T17:53:31Z
 ---
 
 Subprocess management in `src/cli-process.ts` and `src/brokered-commands.ts` has three process-lifecycle and memory-safety bugs:

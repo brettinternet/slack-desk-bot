@@ -4,8 +4,10 @@ title: Fix operator CLI/IPC ergonomics, add automation CLI commands, and remove 
 status: done
 priority: medium
 labels: [product, cli]
+refs:
+    - "https://github.com/brettinternet/slack-desk-bot/commit/2dafdf26f18f5123efae55f23885116a0906d6fd"
 created: 2026-12-07T17:22:08Z
-updated: 2026-12-07T17:44:37Z
+updated: 2026-12-07T17:53:26Z
 ---
 
 Local operator workflows across `slack-desk`, `LocalControlServer`, `ConversationCoordinator`, and `slack-desk-mcp` have several missing commands and friction bugs:

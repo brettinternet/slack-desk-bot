@@ -4,8 +4,10 @@ title: Harden Seatbelt confinement for Codex and Claude backends
 status: done
 priority: urgent
 labels: [security, sandbox]
+refs:
+    - "https://github.com/brettinternet/slack-desk-bot/commit/dda999d9ccd0dd1cea45de87589d395fdc6377f2"
 created: 2026-12-07T17:16:40Z
-updated: 2026-12-07T17:43:50Z
+updated: 2026-12-07T17:53:24Z
 ---
 
 Codex and Claude backends currently rely on `src/seatbelt.ts` as their host isolation boundary, but four defects undermine confinement:
