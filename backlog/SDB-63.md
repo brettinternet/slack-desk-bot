@@ -5,7 +5,7 @@ status: in-progress
 priority: medium
 labels: [performance, mcp]
 created: 2026-12-07T17:20:36Z
-updated: 2026-12-07T18:00:07Z
+updated: 2026-12-07T18:00:40Z
 ---
 
 `McpContextProvider` in `src/mcp-context.ts` currently has heavy per-call and startup overhead:
@@ -25,6 +25,9 @@ Scope:
 
 - [x] startApplication() constructs at most one McpContextProvider and reuses its discovered catalog across readiness check, PiBackend, and Linear automations.
       Evidence: startApplication() creates at most one McpContextProvider and passes it to BACKENDS.checkReady, PiBackend via createBackend/defaultBackend, and linearIssueSource (src/application.ts, src/backend-table.ts); verified by test/application.test.ts.
-- [ ] Consecutive MCP tool calls against the same server reuse the existing Streamable HTTP client session instead of running connect/initialize/close per call, and recover cleanly after an idle close or broken connection.
-- [ ] Token file reading does not synchronously block on every tool invocation, and pooled MCP clients are closed cleanly during application shutdown.
-- [ ] Unit tests in test/mcp-context.test.ts and test/application.test.ts verify session reuse, reconnect, and shutdown cleanup, and task check + task test pass.
+- [x] Consecutive MCP tool calls against the same server reuse the existing Streamable HTTP client session instead of running connect/initialize/close per call, and recover cleanly after an idle close or broken connection.
+      Evidence: McpContextProvider pools one Streamable HTTP connection per server with idle eviction, onclose eviction, and safe reconnect-once on expired/stale sessions or read-only broken transports (src/mcp-context.ts); verified by test/mcp-context.test.ts.
+- [x] Token file reading does not synchronously block on every tool invocation, and pooled MCP clients are closed cleanly during application shutdown.
+      Evidence: defaultConnect uses async readMcpTokenAsync() cached by file stat metadata (mtimeMs/ctimeMs/size/ino) instead of synchronous readFileSync per call, and disposeRuntime() plus startup failure paths close pooled MCP clients via mcpProvider.close() (src/mcp-context.ts, src/application.ts).
+- [x] Unit tests in test/mcp-context.test.ts and test/application.test.ts verify session reuse, reconnect, and shutdown cleanup, and task check + task test pass.
+      Evidence: Added unit tests in test/mcp-context.test.ts and test/application.test.ts covering session reuse, idle eviction, stale/broken reconnect, async token caching, shared provider wiring, and shutdown cleanup; task check, task check:staged, and task test (491 pass, 0 fail) all pass.
